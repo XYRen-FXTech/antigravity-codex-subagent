@@ -1,0 +1,157 @@
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { Jobs } from '../src/jobs.js'
+
+class FakeCodex extends EventEmitter {
+  requests = []
+  replies = []
+  turn = 0
+
+  async initialize() {}
+
+  async request(method, params) {
+    this.requests.push({ method, params })
+    if (method === 'thread/start' || method === 'thread/resume') return { thread: { id: 'thread-a' }, modelProvider: 'openai' }
+    if (method === 'turn/start') {
+      this.turn += 1
+      const turn = { id: 'turn-' + this.turn, status: 'inProgress' }
+      this.emit('event', { method: 'turn/started', params: { threadId: 'thread-a', turn } })
+      return { turn }
+    }
+    if (method === 'turn/interrupt') this.complete('interrupted')
+    return {}
+  }
+
+  complete(status = 'completed') {
+    this.emit('event', { method: 'turn/completed', params: {
+      threadId: 'thread-a', turn: { id: 'turn-' + this.turn, status },
+    } })
+  }
+
+  item(item) {
+    this.emit('event', { method: 'item/completed', params: {
+      threadId: 'thread-a', turnId: 'turn-' + this.turn, item,
+    } })
+  }
+
+  reply(id, result, unsupported) { this.replies.push({ id, result, unsupported }) }
+  close() { this.emit('closed', 'Test disconnected.') }
+}
+
+function fixture(t) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'antigravity-codex-test-')))
+  const config = { roots: [root], dataDir: join(root, 'state'), executable: () => 'fixture' }
+  const peer = new FakeCodex()
+  const jobs = new Jobs(config, () => peer)
+  t.after(() => {
+    jobs.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  return { root, config, peer, jobs }
+}
+
+async function running(jobs, task = 'Add the requested text.') {
+  const started = jobs.start({ task })
+  assert.equal(started.status, 'starting')
+  let update = started
+  while (update.status === 'starting') {
+    update = await jobs.wait({ task_id: started.id, after: update.cursor, wait_ms: 100 })
+  }
+  assert.equal(update.status, 'running')
+  return update
+}
+
+test('return immediately, steer the active turn, and continue the same thread', async t => {
+  const { jobs, peer } = fixture(t)
+  const task = await running(jobs)
+  await jobs.send({ task_id: task.id, message: 'Use the revised design.' })
+  assert.deepEqual(peer.requests.at(-1), {
+    method: 'turn/steer', params: {
+      threadId: 'thread-a', expectedTurnId: 'turn-1', input: [{ type: 'text', text: 'Use the revised design.' }],
+    },
+  })
+  const waiter = jobs.wait({ task_id: task.id, after: task.cursor, wait_ms: 100 })
+  peer.item({ type: 'fileChange', status: 'completed', changes: [{ path: 'ui.js' }, { path: '../outside.txt' }] })
+  peer.item({ type: 'commandExecution', status: 'completed', command: 'node --test', exitCode: 0 })
+  peer.item({ type: 'agentMessage', text: 'Ready for review.' })
+  peer.complete()
+  const result = await waiter
+  assert.equal(result.status, 'completed')
+  assert.deepEqual(result.changedFiles, ['ui.js'])
+  assert.deepEqual(result.checks, [{ command: 'node --test', status: 'completed', exitCode: 0 }])
+  assert.equal(result.summary, 'Ready for review.')
+  await jobs.send({ task_id: task.id, message: 'Apply the next revision.' })
+  await jobs.wait({ task_id: task.id, wait_ms: 100 })
+  assert.equal(peer.requests.find(item => item.method === 'thread/resume').params.threadId, 'thread-a')
+})
+
+test('a second connection cannot start an overlapping write task', async t => {
+  const { jobs, config } = fixture(t)
+  const first = await running(jobs)
+  const other = new Jobs(config, () => new FakeCodex())
+  t.after(() => other.close())
+  assert.throws(() => other.start({ task: 'Concurrent task' }), /owns an overlapping workspace/)
+  assert.equal((await other.wait({ task_id: first.id })).status, 'running')
+  assert.throws(() => other.start({ workspace: join(config.roots[0], '..'), task: 'Outside folder' }))
+})
+
+test('cancellation retains the thread and a disconnected worker does not replay writes', async t => {
+  const { jobs, peer, config } = fixture(t)
+  const first = await running(jobs)
+  assert.equal((await jobs.cancel({ task_id: first.id })).status, 'cancelled')
+  await jobs.send({ task_id: first.id, message: 'Continue with a different change.' })
+  await jobs.wait({ task_id: first.id, wait_ms: 100 })
+  peer.close()
+  const restored = await new Jobs(config).wait({ task_id: first.id })
+  assert.equal(restored.status, 'interrupted')
+  assert.equal(restored.threadId, 'thread-a')
+})
+
+test('requests for human approval are surfaced and never accepted automatically', async t => {
+  const { jobs, peer } = fixture(t)
+  const first = await running(jobs)
+  peer.emit('request', { id: 'req-1', method: 'item/commandExecution/requestApproval',
+    params: { threadId: 'thread-a', turnId: 'turn-1', reason: 'Network access requested.' } })
+  assert.deepEqual(peer.replies, [{ id: 'req-1', result: { decision: 'cancel' }, unsupported: false }])
+  peer.complete('interrupted')
+  const status = await jobs.wait({ task_id: first.id })
+  assert.equal(status.status, 'approval_required')
+  assert.equal(status.reason, 'Network access requested.')
+})
+
+test('several workspaces are locked together and expansion applies only to the next turn', async t => {
+  const { jobs, peer, config, root } = fixture(t)
+  const other = join(root, 'other')
+  const next = join(root, 'next')
+  mkdirSync(other)
+  mkdirSync(next)
+  const scope = { roots: [root, other, next] }
+  const requested = jobs.start({ workspace: root, additional_workspaces: [other], task: 'First turn' }, scope)
+  await jobs.wait({ task_id: requested.id, after: requested.cursor, wait_ms: 100 })
+  const runningTask = await jobs.wait({ task_id: requested.id })
+  assert.equal(runningTask.status, 'running')
+  const firstTurn = peer.requests.find(request => request.method === 'turn/start')
+  assert.deepEqual(firstTurn.params.sandboxPolicy.writableRoots, [root, other])
+  assert.equal(firstTurn.params.sandboxPolicy.networkAccess, false)
+
+  const second = new Jobs(config, () => new FakeCodex())
+  t.after(() => second.close())
+  assert.throws(() => second.start({ workspace: next, task: 'Conflicting write' }, scope), /overlapping/)
+  const expanded = jobs.expand({ task_id: requested.id, directories: [next] }, scope)
+  assert.deepEqual(expanded.workspaces, [root, other, next])
+  assert.deepEqual(expanded.turnWorkspaces, [root, other])
+  assert.equal(expanded.scopeApplies, 'next_turn')
+  await jobs.send({ task_id: requested.id, message: 'A steer' }, scope)
+  assert.equal(peer.requests.at(-1).method, 'turn/steer')
+  assert.equal(peer.requests.at(-1).params.sandboxPolicy, undefined)
+  peer.complete()
+  await jobs.send({ task_id: requested.id, message: 'Second turn' }, scope)
+  await new Promise(resolve => setImmediate(resolve))
+  const turn = peer.requests.findLast(request => request.method === 'turn/start')
+  assert.deepEqual(turn.params.sandboxPolicy.writableRoots, [root, other, next])
+  assert.equal(turn.params.threadId, 'thread-a')
+})

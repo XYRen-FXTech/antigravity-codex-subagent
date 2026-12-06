@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "worker": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/src/server.js"],
+      "timeoutSeconds": 120,
+      "tools": {
+        "codex_start": { "eager": true },
+        "codex_send": { "eager": true },
+        "codex_expand_workspace": { "eager": true },
+        "codex_wait": { "eager": true },
+        "codex_cancel": { "eager": true }
+      }
+    }
+  }
+}
