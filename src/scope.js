@@ -1,4 +1,5 @@
-import { relative } from 'node:path'
+import { mkdirSync, mkdtempSync } from 'node:fs'
+import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { canonicalWorkspace, workspaceList } from './config.js'
 
@@ -24,6 +25,27 @@ export async function projectRoots(server, extra) {
   } catch {
     return []
   }
+}
+
+export async function startScope(server, extra, config, project, args) {
+  const workspace = args.workspace ?? project[0] ?? (config.roots.length === 1 ? config.roots[0] : undefined)
+  const additional_workspaces = args.additional_workspaces ?? project
+  if (workspace) {
+    const scope = await authorizeScope(server, extra, {
+      fixed: config.roots, project, requested: [workspace, ...additional_workspaces],
+    })
+    return { workspace, additional_workspaces, scope }
+  }
+  if (additional_workspaces.length) {
+    throw new Error('Specify a primary workspace directory, or omit all directories to run without a project.')
+  }
+  if (args.images?.length) throw new Error('Workspace-relative images require a project workspace.')
+
+  const parent = join(config.dataDir, 'standalone-workspaces')
+  mkdirSync(parent, { recursive: true, mode: 0o700 })
+  const temporary = canonicalWorkspace(mkdtempSync(join(parent, 'task-')))
+  return { workspace: temporary, additional_workspaces: [], temporary: true,
+    scope: { roots: [temporary], approved: [temporary] } }
 }
 
 export async function authorizeScope(server, extra, { fixed, project, requested, previouslyApproved = [] }) {
@@ -54,7 +76,7 @@ export async function authorizeScope(server, extra, { fixed, project, requested,
     },
   }, { relatedRequestId: extra.requestId, signal: extra.signal, timeout: 90_000 })
   if (reply.action !== 'accept' || reply.content?.allow !== true) {
-    throw new Error('The additional directories were not approved. No write scope was changed.')
+    throw new Error('The requested directories were not approved. To start without a project, omit both workspace and additional_workspaces.')
   }
   if (outside.some(path => relative(path, canonicalWorkspace(path)) !== '')) {
     throw new Error('An approved directory changed while waiting for confirmation. Request scope again.')

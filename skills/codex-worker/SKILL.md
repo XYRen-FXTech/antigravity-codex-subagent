@@ -7,9 +7,12 @@ Handle the conversation, design, and acceptance yourself. When the user asks
 Codex to implement, call `codex_start` with a concise goal, relevant context,
 the authorized scope, and acceptance criteria. Pass useful local screenshots
 as `images` only when they are under the task's workspace.
-Pass the active project root as `workspace` when known. The other opened
-Antigravity roots are included by default. Use `additional_workspaces: []`
-if the task only needs its primary directory.
+Omit `workspace` and `additional_workspaces` by default. The plugin uses the
+active Antigravity project, or starts in an empty task directory in a standalone
+conversation. If `temporaryWorkspace` is true, use the returned directory for
+scratch work and do not assume project write access. Specify `workspace` when
+the task needs a particular project root and `additional_workspaces: []` when
+the task only needs that directory. Leave `workspace_context` unset.
 
 Use `codex_expand_workspace` when an existing task needs another folder. The
 host asks the user to confirm folders outside the current project. If expansion
@@ -28,3 +31,8 @@ Use `codex_cancel` when the user wants to stop ongoing work. Treat a completed
 turn as a result to verify. Inspect the changed files, run appropriate checks,
 and report exactly what passed or still needs work. Keep implementation changes
 in the Codex workspace so two executors do not edit the same files.
+
+Once you have accepted a task's result and decided it needs no further turns,
+explicitly call `codex_close` with its task ID to archive the Codex conversation.
+Leave it open while you may need follow-up. For an active task, wait for it to
+end or use `codex_cancel` if the user wants to stop it first.

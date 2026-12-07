@@ -123,6 +123,51 @@ test('requests for human approval are surfaced and never accepted automatically'
   assert.equal(status.reason, 'Network access requested.')
 })
 
+test('only an explicit close archives an idle task and leaves its result available across connections', async t => {
+  const { jobs, peer, config, root } = fixture(t)
+  const first = await running(jobs)
+  await assert.rejects(jobs.archive({ task_id: first.id }), /still active/)
+  peer.item({ type: 'agentMessage', text: 'Finished work.' })
+  peer.complete()
+  assert.equal(peer.requests.some(request => request.method === 'thread/archive'), false)
+
+  const closed = await jobs.archive({ task_id: first.id })
+  assert.equal(closed.archived, true)
+  assert.equal(closed.status, 'completed')
+  assert.deepEqual(peer.requests.at(-1), { method: 'thread/archive', params: { threadId: 'thread-a' } })
+  const another = new Jobs(config, () => assert.fail('An archived task must not reopen Codex.'))
+  assert.equal((await another.wait({ task_id: first.id })).summary, 'Finished work.')
+  assert.deepEqual(await another.archive({ task_id: first.id }), closed)
+  await assert.rejects(another.send({ task_id: first.id, message: 'Continue.' }), /has been archived/)
+  assert.throws(() => another.expand({ task_id: first.id, directories: [root] }), /has been archived/)
+})
+
+test('close holds the task lock and can be retried when Codex rejects the archive', async t => {
+  const { jobs, peer, config } = fixture(t)
+  const first = await running(jobs)
+  peer.complete()
+  const request = peer.request.bind(peer)
+  let rejectArchive
+  peer.request = (method, params) => method === 'thread/archive'
+    ? new Promise((_, reject) => { rejectArchive = reject }) : request(method, params)
+  const pending = jobs.archive({ task_id: first.id })
+  await new Promise(resolve => setImmediate(resolve))
+  const another = new Jobs(config, () => new FakeCodex())
+  t.after(() => another.close())
+  await assert.rejects(another.send({ task_id: first.id, message: 'Race.' }), { code: 'ELOCKED' })
+  rejectArchive(new Error('Temporary archive error.'))
+  await assert.rejects(pending, /Temporary archive error/)
+  assert.equal((await jobs.wait({ task_id: first.id })).archived, undefined)
+  peer.request = async (method, params) => {
+    if (method === 'thread/archive') throw new Error('Archive already moved.')
+    if (method === 'thread/read') return { thread: {
+      id: params.threadId, path: join(config.dataDir, 'archived_sessions', 'fixture.jsonl'),
+    } }
+    return request(method, params)
+  }
+  assert.equal((await jobs.archive({ task_id: first.id })).archived, true)
+})
+
 test('several workspaces are locked together and expansion applies only to the next turn', async t => {
   const { jobs, peer, config, root } = fixture(t)
   const other = join(root, 'other')

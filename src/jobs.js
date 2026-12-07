@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { join, relative, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import lockfile from 'proper-lockfile'
 import { AppServer } from './app-server.js'
 import { inside, taskInput, workspaceFor, workspaceList } from './config.js'
@@ -29,14 +29,14 @@ export class Jobs {
     this.leases = new WorkspaceLeases(config.dataDir)
   }
 
-  start({ workspace, task, images, additional_workspaces = [] }, scope = { roots: this.config.roots }) {
+  start({ workspace, task, images, additional_workspaces = [], temporary = false }, scope = { roots: this.config.roots }) {
     const root = workspaceFor(scope.roots, workspace)
     const workspaces = this.#validatePlan([root, ...additional_workspaces], scope)
     const input = taskInput(root, task, images)
     const job = {
       state: {
         id: randomUUID(), workspace: root, status: 'starting', cursor: 0,
-        workspaces, approvedWorkspaces: scope.approved ?? [], changedFiles: [], checks: [],
+        workspaces, approvedWorkspaces: scope.approved ?? [], temporaryWorkspace: temporary, changedFiles: [], checks: [],
       },
     }
     this.#acquire(job)
@@ -47,13 +47,13 @@ export class Jobs {
   }
 
   workspacePlan(task_id) {
-    const job = this.#get(task_id)
+    const job = this.#unarchivedTask(task_id)
     return { workspace: job.state.workspace, workspaces: job.state.workspaces, approved: job.state.approvedWorkspaces }
   }
 
   expand({ task_id, directories }, scope = { roots: this.config.roots }) {
     return this.#changeTask(task_id, () => {
-      const job = this.#get(task_id)
+      const job = this.#unarchivedTask(task_id)
       if (!job.release && this.leases.active(job.state.leaseId)) {
         throw new Error('This task is active on another MCP connection.')
       }
@@ -81,7 +81,7 @@ export class Jobs {
   }
 
   #prepareSend(task_id, message, images, scope) {
-    const job = this.#get(task_id)
+    const job = this.#unarchivedTask(task_id)
     const workspaces = this.#validatePlan(job.state.workspaces, scope)
     const input = taskInput(job.state.workspace, message, images)
     if (job.release && job.state.status === 'approval_required') {
@@ -139,6 +139,33 @@ export class Jobs {
     return { ...job.state }
   }
 
+  async archive({ task_id }) {
+    const unlock = this.#lockTask(task_id)
+    try {
+      const job = this.#get(task_id)
+      if (job.state.archived) return { ...job.state }
+      if (job.release || this.leases.active(job.state.leaseId)) {
+        throw new Error('This Codex task is still active. Wait or cancel it before archiving.')
+      }
+      const { threadId } = job.state
+      if (!threadId) throw new Error('This task did not create a Codex conversation.')
+      const peer = await this.#connection()
+      try {
+        await peer.request('thread/archive', { threadId })
+      } catch (error) {
+        // Codex can reject a retry if a previous call already moved the rollout.
+        const stored = await this.#connection().then(connection => connection.request('thread/read', { threadId })).catch(() => undefined)
+        const thread = stored?.thread
+        if (thread?.id !== threadId || typeof thread.path !== 'string'
+          || basename(dirname(thread.path)) !== 'archived_sessions') throw error
+      }
+      this.#update(job, { archived: true }, true)
+      return { ...job.state }
+    } finally {
+      unlock()
+    }
+  }
+
   close() {
     this.#peer?.close()
   }
@@ -158,10 +185,20 @@ export class Jobs {
     job.state.turnWorkspaces = [...job.state.workspaces]
   }
 
-  #changeTask(id, operation) {
+  #lockTask(id) {
     if (!/^[a-f0-9-]{36}$/i.test(id)) throw new Error('Invalid task ID.')
-    const unlock = lockfile.lockSync(this.#file(id), { realpath: false, stale: 30_000 })
+    return lockfile.lockSync(this.#file(id), { realpath: false, stale: 30_000 })
+  }
+
+  #changeTask(id, operation) {
+    const unlock = this.#lockTask(id)
     try { return operation() } finally { unlock() }
+  }
+
+  #unarchivedTask(id) {
+    const job = this.#get(id)
+    if (job.state.archived) throw new Error('This Codex task has been archived. Start a new task to continue working.')
+    return job
   }
 
   #get(id) {
@@ -184,7 +221,7 @@ export class Jobs {
     return { state }
   }
 
-  #update(job, changes = {}) {
+  #update(job, changes = {}, requirePersistence = false) {
     Object.assign(job.state, changes)
     job.state.cursor += 1
     const file = this.#file(job.state.id)
@@ -195,6 +232,7 @@ export class Jobs {
     } catch {
       job.state.message = 'Could not persist the current task status.'
       try { rmSync(temp, { force: true }) } catch {}
+      if (requirePersistence) throw new Error('Codex archived the conversation, but the plugin could not save the new task status. Retry codex_close.')
     }
     this.#events.emit(job.state.id)
   }

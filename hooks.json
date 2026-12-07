@@ -1,0 +1,12 @@
+{
+  "codex-subagent": {
+    "PreToolUse": [
+      {
+        "matcher": "^(call_mcp_tool|mcp_codex-subagent_worker_(codex_start|codex_send|codex_expand_workspace))$",
+        "hooks": [
+          { "type": "command", "command": "node ./src/workspace-hook.js", "timeout": 15 }
+        ]
+      }
+    ]
+  }
+}

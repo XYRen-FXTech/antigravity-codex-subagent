@@ -3,16 +3,23 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
 import { settings } from './config.js'
 import { Jobs } from './jobs.js'
-import { authorizeScope, projectRoots } from './scope.js'
+import { authorizeScope, projectRoots, startScope } from './scope.js'
+import { takeWorkspaceContext } from './workspace-context.js'
 
 const config = settings()
 const jobs = new Jobs(config)
-const server = new McpServer({ name: 'antigravity-codex-subagent', version: '0.2.0' })
+const server = new McpServer({ name: 'antigravity-codex-subagent', version: '0.2.3' })
 const taskId = z.string().uuid().describe('Task ID returned by codex_start.')
 const images = z.array(z.string().min(1).max(320)).max(4).optional()
   .describe('Optional workspace-relative image paths for this instruction.')
 const prompt = z.string().trim().min(1).max(18000)
 const directories = z.array(z.string().min(1).max(768)).max(32)
+const workspace_context = z.string().uuid().optional().describe('Internal Antigravity hook data. Leave unset.')
+
+function currentProject(name, args, extra) {
+  const roots = takeWorkspaceContext(name, args.workspace_context)
+  return roots.length ? roots : projectRoots(server.server, extra)
+}
 
 function approve(extra, project, requested, previouslyApproved) {
   return authorizeScope(server.server, extra, { fixed: config.roots, project, requested, previouslyApproved })
@@ -30,30 +37,27 @@ function tool(name, description, inputSchema, handler, readOnly = false) {
     })
 }
 
-tool('codex_start', 'Start a local Codex task in the active Antigravity project. Returns a task ID without waiting for completion.',
-  { workspace: z.string().max(768).optional().describe('Primary absolute directory. Defaults to the first active project root.'),
+tool('codex_start', 'Start a local Codex task in the active project or in a temporary directory if no project is available. Returns a task ID immediately.',
+  { workspace: z.string().min(1).max(768).optional().describe('Primary absolute directory. Omit to use the active project or start without a project.'),
     additional_workspaces: directories.optional().describe('Additional absolute directories. Defaults to the other active project roots. Pass [] for only the primary root.'),
-    task: prompt.describe('Goal, relevant context, scope, and acceptance criteria.'), images },
+    task: prompt.describe('Goal, relevant context, scope, and acceptance criteria.'), images, workspace_context },
   async (args, extra) => {
-    const project = await projectRoots(server.server, extra)
-    const workspace = args.workspace ?? project[0] ?? (config.roots.length === 1 ? config.roots[0] : undefined)
-    if (!workspace) throw new Error('Specify a primary workspace directory.')
-    const additional = args.additional_workspaces ?? project
-    const scope = await approve(extra, project, [workspace, ...additional])
-    return jobs.start({ ...args, workspace, additional_workspaces: additional }, scope)
+    const project = await currentProject('codex_start', args, extra)
+    const { scope, ...selection } = await startScope(server.server, extra, config, project, args)
+    return jobs.start({ ...args, ...selection }, scope)
   })
 tool('codex_send', 'Send an instruction to an existing task. Steers an active turn or starts another turn on its same Codex thread.',
-  { task_id: taskId, message: prompt, images },
+  { task_id: taskId, message: prompt, images, workspace_context },
   async (args, extra) => {
     const { workspaces, approved } = jobs.workspacePlan(args.task_id)
-    const project = await projectRoots(server.server, extra)
+    const project = await currentProject('codex_send', args, extra)
     return jobs.send(args, await approve(extra, project, workspaces, approved))
   })
 tool('codex_expand_workspace', 'Add directories to an existing task for its next turn. Project roots are already available. Directories outside the project require user confirmation.',
-  { task_id: taskId, directories: directories.min(1).describe('Additional absolute directories to include in the next turn.') },
+  { task_id: taskId, directories: directories.min(1).describe('Additional absolute directories to include in the next turn.'), workspace_context },
   async (args, extra) => {
     const { workspaces, approved } = jobs.workspacePlan(args.task_id)
-    const project = await projectRoots(server.server, extra)
+    const project = await currentProject('codex_expand_workspace', args, extra)
     const scope = await approve(extra, project, [...workspaces, ...args.directories], approved)
     return jobs.expand(args, scope)
   })
@@ -63,6 +67,8 @@ tool('codex_wait', 'Get task status or briefly wait for an update. Use the retur
   (args, extra) => jobs.wait(args, extra.signal), true)
 tool('codex_cancel', 'Interrupt the current Codex turn while keeping its thread and edits for inspection.',
   { task_id: taskId }, args => jobs.cancel(args))
+tool('codex_close', 'Explicitly finish an idle Codex task and archive its conversation. Use after accepting its result or deciding no further work is needed.',
+  { task_id: taskId }, args => jobs.archive(args))
 
 const transport = new StdioServerTransport()
 server.server.onclose = () => jobs.close()

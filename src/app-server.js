@@ -1,22 +1,24 @@
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { StringDecoder } from 'node:string_decoder'
+
+// App Server notifications may embed an entire image as Base64.
+const maxFrameBytes = 32 * 1024 * 1024
 
 export class AppServer extends EventEmitter {
   #child
   #pending = new Map()
   #sequence = 0
-  #buffer = ''
-  #decoder = new StringDecoder('utf8')
+  #fragments = []
+  #frameBytes = 0
   #closed = false
 
-  constructor(executable) {
+  constructor(executable, launch = spawn) {
     super()
     const env = { ...process.env }
     for (const name of Object.keys(env)) {
       if (/^(OPENAI_API_KEY|CODEX_API_KEY)$/i.test(name)) delete env[name]
     }
-    this.#child = spawn(executable, ['app-server', '--listen', 'stdio://'], {
+    this.#child = launch(executable, ['app-server', '--listen', 'stdio://'], {
       env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
     })
     this.#child.stdout.on('data', chunk => this.#read(chunk))
@@ -27,7 +29,7 @@ export class AppServer extends EventEmitter {
 
   async initialize() {
     await this.request('initialize', {
-      clientInfo: { name: 'antigravity_codex_subagent', title: 'Antigravity Codex Subagent', version: '0.2.0' },
+      clientInfo: { name: 'antigravity_codex_subagent', title: 'Antigravity Codex Subagent', version: '0.2.3' },
     })
     this.#write({ method: 'initialized' })
     const result = await this.request('account/read', { refreshToken: false })
@@ -53,6 +55,8 @@ export class AppServer extends EventEmitter {
   close(reason = 'Codex App Server was stopped.') {
     if (this.#closed) return
     this.#closed = true
+    this.#fragments = []
+    this.#frameBytes = 0
     for (const pending of this.#pending.values()) {
       clearTimeout(pending.timer)
       pending.reject(new Error(reason))
@@ -71,14 +75,29 @@ export class AppServer extends EventEmitter {
   }
 
   #read(chunk) {
-    this.#buffer += this.#decoder.write(chunk)
-    let end
-    while ((end = this.#buffer.indexOf('\n')) >= 0) {
-      const line = this.#buffer.slice(0, end).trim()
-      this.#buffer = this.#buffer.slice(end + 1)
-      if (!line) continue
+    let start = 0
+    while (!this.#closed && start < chunk.length) {
+      const end = chunk.indexOf(0x0a, start)
+      const fragment = chunk.subarray(start, end < 0 ? chunk.length : end)
+      this.#frameBytes += fragment.length
+      if (this.#frameBytes > maxFrameBytes) {
+        this.close('Codex App Server message exceeded the 32 MiB limit.')
+        return
+      }
+      if (end < 0) {
+        this.#fragments.push(fragment)
+        return
+      }
+
+      // Decode only after finding the newline, so multibyte text may span reads.
+      const frame = this.#fragments.length
+        ? Buffer.concat([...this.#fragments, fragment], this.#frameBytes) : fragment
+      this.#fragments = []
+      this.#frameBytes = 0
+      start = end + 1
       try {
-        if (line.length > 4 * 1024 * 1024) throw new Error('Oversized event')
+        const line = frame.toString('utf8').trim()
+        if (!line) continue
         const message = JSON.parse(line)
         if (typeof message.method === 'string') {
           this.emit(Object.hasOwn(message, 'id') ? 'request' : 'event', message)
@@ -95,6 +114,5 @@ export class AppServer extends EventEmitter {
         return
       }
     }
-    if (this.#buffer.length > 4 * 1024 * 1024) this.close('Oversized Codex App Server response.')
   }
 }

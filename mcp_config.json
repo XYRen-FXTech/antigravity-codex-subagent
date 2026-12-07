@@ -9,7 +9,8 @@
         "codex_send": { "eager": true },
         "codex_expand_workspace": { "eager": true },
         "codex_wait": { "eager": true },
-        "codex_cancel": { "eager": true }
+        "codex_cancel": { "eager": true },
+        "codex_close": { "eager": true }
       }
     }
   }
