@@ -3,5 +3,5 @@
   "name": "codex-subagent",
   "displayName": "Codex Subagent",
   "description": "Delegate implementation to local Codex, steer live turns, and retrieve scoped results.",
-  "version": "0.2.5"
+  "version": "0.2.6"
 }

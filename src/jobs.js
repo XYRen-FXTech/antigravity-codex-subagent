@@ -15,6 +15,29 @@ function text(value, limit) {
   return typeof value === 'string' ? value.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '').slice(0, limit) : ''
 }
 
+async function modelCatalog(peer) {
+  const models = []
+  let cursor
+  do {
+    const page = await peer.request('model/list', { modelProvider: 'openai', includeHidden: false, limit: 100, cursor })
+    models.push(...page.data)
+    if (page.nextCursor === cursor) break
+    cursor = page.nextCursor
+  } while (cursor)
+  return models
+}
+
+function reasoningOptions(model) {
+  return model?.supportedReasoningEfforts?.map(option => option.reasoningEffort) ?? []
+}
+
+function validateEffort(model, effort) {
+  const options = reasoningOptions(model)
+  if (effort && options.length && !options.includes(effort)) {
+    throw new Error(`Codex model ${model.model} does not support ${effort}. Available reasoning levels: ${options.join(', ')}.`)
+  }
+}
+
 export class Jobs {
   #local = new Map()
   #threads = new Map()
@@ -29,20 +52,29 @@ export class Jobs {
     this.leases = new WorkspaceLeases(config.dataDir)
   }
 
-  start({ workspace, task, images, additional_workspaces = [], temporary = false }, scope = { roots: this.config.roots }) {
+  async listModels() {
+    const models = await modelCatalog(await this.#connection())
+    return { models: models.map(item => ({
+      model: item.model, displayName: item.displayName, isDefault: item.isDefault,
+      defaultReasoningEffort: item.defaultReasoningEffort, supportedReasoningEfforts: reasoningOptions(item),
+    })) }
+  }
+
+  start({ workspace, task, images, model, reasoning_effort: effort, additional_workspaces = [], temporary = false }, scope = { roots: this.config.roots }) {
     const root = workspaceFor(scope.roots, workspace)
     const workspaces = this.#validatePlan([root, ...additional_workspaces], scope)
     const input = taskInput(root, task, images)
     const job = {
       state: {
         id: randomUUID(), workspace: root, status: 'starting', cursor: 0,
+        requestedModel: model, requestedReasoningEffort: effort,
         workspaces, approvedWorkspaces: scope.approved ?? [], temporaryWorkspace: temporary, changedFiles: [], checks: [],
       },
     }
     this.#acquire(job)
     this.#local.set(job.state.id, job)
     this.#update(job)
-    void this.#open(job, input, false)
+    void this.#open(job, input, false, { model, effort })
     return { ...job.state }
   }
 
@@ -63,8 +95,8 @@ export class Jobs {
     })
   }
 
-  async send({ task_id, message, images }, scope = { roots: this.config.roots }) {
-    const result = this.#changeTask(task_id, () => this.#prepareSend(task_id, message, images, scope))
+  async send({ task_id, message, images, model, reasoning_effort: effort }, scope = { roots: this.config.roots }) {
+    const result = this.#changeTask(task_id, () => this.#prepareSend(task_id, message, images, scope, { model, effort }))
     if (result.steer) {
       const { job, input } = result
       try {
@@ -76,11 +108,16 @@ export class Jobs {
       }
       return { ...job.state }
     }
-    void this.#open(result.job, result.input, true)
+    const { job, input } = result
+    const changedModel = model && model !== (job.state.requestedModel ?? job.state.model)
+    void this.#open(job, input, true, {
+      model: model ?? job.state.requestedModel,
+      effort: effort ?? (changedModel ? undefined : job.state.requestedReasoningEffort),
+    })
     return { ...result.job.state }
   }
 
-  #prepareSend(task_id, message, images, scope) {
+  #prepareSend(task_id, message, images, scope, { model, effort }) {
     const job = this.#unarchivedTask(task_id)
     const workspaces = this.#validatePlan(job.state.workspaces, scope)
     const input = taskInput(job.state.workspace, message, images)
@@ -91,6 +128,9 @@ export class Jobs {
       throw new Error('A turn is starting or stopping. Check codex_wait before sending more input.')
     }
     if (job.state.status === 'running') {
+      if (model && job.state.model !== model || effort && job.state.reasoningEffort !== effort) {
+        throw new Error('Wait for the current turn to end before changing its model or reasoning level.')
+      }
       if (!job.peer || !job.state.turnId || job.sending) {
         throw new Error('The active turn is not ready on this connection. Check codex_wait.')
       }
@@ -269,16 +309,26 @@ export class Jobs {
     return this.#ready
   }
 
-  async #open(job, input, resume) {
+  async #open(job, input, resume, { model, effort }) {
     try {
       const peer = await this.#connection()
       job.peer = peer
       if (job.cancelRequested) return this.#finish(job, 'cancelled')
       const cwd = job.state.workspace
       const { config: local } = await peer.request('config/read', { cwd, includeLayers: false }).catch(() => ({}))
+      const catalog = model || effort ? await modelCatalog(peer) : []
+      const selected = model ? catalog.find(item => item.model === model) : undefined
+      if (model && !selected) {
+        throw new Error(`Codex model ${model} is unavailable. Use codex_list_models to see the current choices.`)
+      }
+      validateEffort(selected, effort)
       if (!job.release || job.cancelRequested) return this.#finish(job, 'cancelled')
+      const configuredEffort = local?.model_reasoning_effort
+      const selectedEffort = effort ?? (selected && (reasoningOptions(selected).includes(configuredEffort)
+        ? configuredEffort : selected.defaultReasoningEffort))
       const config = {
-        cwd, modelProvider: 'openai', sandbox: 'workspace-write', approvalPolicy: local?.approval_policy ?? 'on-request',
+        cwd, model, modelProvider: 'openai', sandbox: 'workspace-write', approvalPolicy: local?.approval_policy ?? 'on-request',
+        config: selectedEffort ? { model_reasoning_effort: selectedEffort } : undefined,
         // If settings could not be read, keep the server's existing reviewer selection.
         approvalsReviewer: local ? local.approvals_reviewer ?? 'auto_review' : undefined,
       }
@@ -290,9 +340,15 @@ export class Jobs {
         throw new Error('Codex did not confirm the expected conversation.')
       }
       if (opened.modelProvider !== 'openai') throw new Error('Codex did not select its OpenAI provider.')
+      if (model && opened.model !== model) throw new Error(`Codex did not select the requested model ${model}.`)
+      if (!selected) validateEffort(catalog.find(item => item.model === opened.model), effort)
+      if (effort && opened.reasoningEffort !== effort) throw new Error(`Codex did not select the requested reasoning level ${effort}.`)
       if (!job.release) return
       this.#threads.set(threadId, job)
-      this.#update(job, { threadId, approvalsReviewer: opened.approvalsReviewer })
+      this.#update(job, {
+        threadId, requestedModel: model, requestedReasoningEffort: effort, model: opened.model, reasoningEffort: opened.reasoningEffort,
+        approvalsReviewer: opened.approvalsReviewer,
+      })
       if (job.cancelRequested) return this.#finish(job, 'cancelled')
       const turnWorkspaces = job.state.turnWorkspaces
       job.gitBefore = new Map(turnWorkspaces.map(path => [path, gitState(path)]))
@@ -322,6 +378,10 @@ export class Jobs {
   #event({ method, params }) {
     const job = this.#threads.get(params?.threadId)
     if (!job?.release) return
+    if (method === 'model/rerouted' && typeof params.toModel === 'string') {
+      this.#update(job, { model: params.toModel })
+      return
+    }
     if (method === 'turn/started') {
       this.#update(job, { turnId: params.turn.id, status: 'running' })
       if (job.cancelRequested) void this.#interrupt(job)

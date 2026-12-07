@@ -8,12 +8,16 @@ import { takeWorkspaceContext } from './workspace-context.js'
 
 const config = settings()
 const jobs = new Jobs(config)
-const server = new McpServer({ name: 'antigravity-codex-subagent', version: '0.2.5' })
+const server = new McpServer({ name: 'antigravity-codex-subagent', version: '0.2.6' })
 const taskId = z.string().uuid().describe('Task ID returned by codex_start.')
 const images = z.array(z.string().min(1).max(320)).max(4).optional()
   .describe('Optional workspace-relative image paths for this instruction.')
 const prompt = z.string().trim().min(1).max(48_000)
 const directories = z.array(z.string().min(1).max(768)).max(32)
+const model = z.string().trim().regex(/^[a-z0-9][a-z0-9._-]{0,119}$/i).optional()
+  .describe('Exact model ID from codex_list_models. Omit to use the task or local default.')
+const reasoning_effort = z.string().trim().regex(/^[a-z][a-z0-9_-]{0,31}$/).optional()
+  .describe('Reasoning effort supported by the selected model. See codex_list_models.')
 const workspace_context = z.string().uuid().optional().describe('Internal Antigravity hook data. Leave unset.')
 
 function currentProject(name, args, extra) {
@@ -37,17 +41,18 @@ function tool(name, description, inputSchema, handler, readOnly = false) {
     })
 }
 
+tool('codex_list_models', 'List models and supported reasoning levels currently available to the signed-in Codex account.', {}, () => jobs.listModels(), true)
 tool('codex_start', 'Start a local Codex task in the active project or in a temporary directory if no project is available. Returns a task ID immediately.',
   { workspace: z.string().min(1).max(768).optional().describe('Primary absolute directory. Omit to use the active project or start without a project.'),
     additional_workspaces: directories.optional().describe('Additional absolute directories. Defaults to the other active project roots. Pass [] for only the primary root.'),
-    task: prompt.describe('Goal, relevant context, scope, and acceptance criteria.'), images, workspace_context },
+    task: prompt.describe('Goal, relevant context, scope, and acceptance criteria.'), images, model, reasoning_effort, workspace_context },
   async (args, extra) => {
     const project = await currentProject('codex_start', args, extra)
     const { scope, ...selection } = await startScope(server.server, extra, config, project, args)
     return jobs.start({ ...args, ...selection }, scope)
   })
-tool('codex_send', 'Send an instruction to an existing task. Steers an active turn or starts another turn on its same Codex thread.',
-  { task_id: taskId, message: prompt, images, workspace_context },
+tool('codex_send', 'Send an instruction to an existing task. Steers an active turn or starts another turn on its same Codex thread. Change the model or reasoning level between turns.',
+  { task_id: taskId, message: prompt, images, model, reasoning_effort, workspace_context },
   async (args, extra) => {
     const { workspaces, approved } = jobs.workspacePlan(args.task_id)
     const project = await currentProject('codex_send', args, extra)

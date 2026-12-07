@@ -11,14 +11,18 @@ class FakeCodex extends EventEmitter {
   replies = []
   turn = 0
   config = {}
+  catalog = [{ model: 'gpt-6.2-sol', displayName: 'GPT-6.2 Sol', isDefault: true,
+    defaultReasoningEffort: 'low', supportedReasoningEfforts: ['low', 'xhigh'].map(reasoningEffort => ({ reasoningEffort })) }]
 
   async initialize() {}
 
   async request(method, params) {
     this.requests.push({ method, params })
     if (method === 'config/read') return { config: this.config }
+    if (method === 'model/list') return { data: this.catalog, nextCursor: null }
     if (method === 'thread/start' || method === 'thread/resume') return {
       thread: { id: 'thread-a' }, modelProvider: 'openai', approvalsReviewer: params.approvalsReviewer ?? 'user',
+      model: params.model ?? this.catalog[0].model, reasoningEffort: params.config?.model_reasoning_effort ?? 'xhigh',
     }
     if (method === 'turn/start') {
       this.turn += 1
@@ -116,6 +120,57 @@ test('respect the configured reviewer at task startup and re-read it on resume',
   const resumed = await jobs.wait({ task_id: task.id, wait_ms: 100 })
   assert.equal(resumed.approvalsReviewer, 'auto_review')
   assert.equal(peer.requests.find(item => item.method === 'thread/resume').params.approvalsReviewer, 'auto_review')
+})
+
+test('model discovery refreshes from Codex and an explicit choice survives resume', async t => {
+  const { jobs, peer } = fixture(t)
+  assert.deepEqual((await jobs.listModels()).models.map(entry => entry.model), ['gpt-6.2-sol'])
+  const future = 'gpt-future-model-fixture'
+  peer.config.model_reasoning_effort = 'xhigh'
+  peer.catalog.push({ model: future, displayName: 'Future model fixture', defaultReasoningEffort: 'medium',
+    supportedReasoningEfforts: ['medium', 'high'].map(reasoningEffort => ({ reasoningEffort })) })
+  const { models } = await jobs.listModels()
+  assert.deepEqual(models.map(entry => entry.model), ['gpt-6.2-sol', future])
+  assert.deepEqual(models[1].supportedReasoningEfforts, ['medium', 'high'])
+  let task = jobs.start({ task: 'Use the selected model.', model: future })
+  while (task.status === 'starting') task = await jobs.wait({ task_id: task.id, after: task.cursor, wait_ms: 100 })
+  assert.equal(task.status, 'running')
+  assert.equal(task.model, future)
+  assert.equal(task.reasoningEffort, 'medium')
+  await assert.rejects(jobs.send({ task_id: task.id, message: 'Switch now.', model: 'gpt-6.2-sol' }), /turn to end/)
+  await assert.rejects(jobs.send({ task_id: task.id, message: 'Switch effort now.', reasoning_effort: 'high' }), /turn to end/)
+
+  peer.complete()
+  await jobs.send({ task_id: task.id, message: 'Keep the model with higher effort.', reasoning_effort: 'high' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(peer.requests.findLast(entry => entry.method === 'thread/resume').params.model, future)
+  assert.equal((await jobs.wait({ task_id: task.id })).reasoningEffort, 'high')
+  peer.complete()
+  await jobs.send({ task_id: task.id, message: 'Keep both choices.' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal((await jobs.wait({ task_id: task.id })).reasoningEffort, 'high')
+  peer.complete()
+  await jobs.send({ task_id: task.id, message: 'Switch now.', model: 'gpt-6.2-sol' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(peer.requests.findLast(entry => entry.method === 'thread/resume').params.model, 'gpt-6.2-sol')
+  assert.equal((await jobs.wait({ task_id: task.id })).model, 'gpt-6.2-sol')
+  assert.equal((await jobs.wait({ task_id: task.id })).reasoningEffort, 'xhigh')
+})
+
+test('an unavailable or changed model fails without starting a turn', async t => {
+  const { jobs, peer } = fixture(t)
+  const request = peer.request.bind(peer)
+  peer.request = async (method, params) => {
+    const result = await request(method, params)
+    return method === 'thread/start' ? { ...result, model: 'different-model' } : result
+  }
+  for (const [model, reasoning_effort] of [['unavailable-model'], ['gpt-6.2-sol'], ['gpt-6.2-sol', 'unsupported']]) {
+    let task = jobs.start({ task: 'Use only the selected model.', model, reasoning_effort })
+    while (task.status === 'starting') task = await jobs.wait({ task_id: task.id, after: task.cursor, wait_ms: 100 })
+    assert.equal(task.status, 'failed')
+    assert.match(task.reason, /unavailable|did not select|does not support/)
+  }
+  assert.equal(peer.requests.some(entry => entry.method === 'turn/start'), false)
 })
 
 test('a second connection cannot start an overlapping write task', async t => {

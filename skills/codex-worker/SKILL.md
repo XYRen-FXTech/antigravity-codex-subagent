@@ -14,6 +14,13 @@ scratch work and do not assume project write access. Specify `workspace` when
 the task needs a particular project root and `additional_workspaces: []` when
 the task only needs that directory. Leave `workspace_context` unset.
 
+When the user requests a particular Codex model, call `codex_list_models` for
+the current account choices and pass the exact ID as `model` in `codex_start`.
+When a reasoning level is requested, pass a supported `reasoning_effort` from
+that model's listing. Check the actual `model` and `reasoningEffort` in task
+status. If a selection is unavailable, report that result. To change either
+setting on the same task, wait for the active turn to end and use `codex_send`.
+
 Use `codex_expand_workspace` when an existing task needs another folder. The
 host asks the user to confirm folders outside the current project. If expansion
 is declined, continue within the original scope. Expanded write scope takes

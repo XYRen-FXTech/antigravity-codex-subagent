@@ -12,12 +12,15 @@
 
 ## 任务流程
 
+- `codex_list_models` 查询已登录 Codex 账户当前可用的模型、各模型支持的推理等级和默认等级。列表实时来自 Codex，随账户权限和模型更新变化。
 - `codex_start` 接收任务目标、范围、验收条件和可选的工作区内截图，立即返回任务 ID。省略目录参数时优先使用 Antigravity 当前项目，首个目录作主工作目录。无项目且未指定目录时，会为这项任务分配独立的空目录，返回 `temporaryWorkspace: true`。可以指定 `workspace` 和 `additional_workspaces`，额外目录传入空列表时只使用主目录。
 - `codex_send` 可向运行中的轮次追加指令，轮次结束后用同一个 Codex 会话继续。
 - `codex_expand_workspace` 为现有任务加入目录。正在运行的轮次继续使用原范围，下一次 `codex_send` 开启新轮次时采用新范围。
 - `codex_wait` 查询状态，或用返回的游标等待最多 20 秒。完成后返回文件、相关验证命令的退出状态和 Codex 摘要。
 - `codex_cancel` 中断当前轮次，保留已有改动和会话供核对。
 - `codex_close` 供主 Agent 验收后明确结束任务。它归档已停止的 Codex 会话，保留对话记录、任务结果和工作区文件。已归档任务仍可用 `codex_wait` 查看结果。若需要再派工，创建新任务。
+
+`codex_start.model` 接受模型列表中的 ID，例如 `gpt-6.2-astra`，并可用 `reasoning_effort` 指定该模型支持的等级。省略模型时使用本机 Codex 默认模型。选定模型但省略推理等级时，优先使用本机配置中该模型支持的等级，随后使用模型自身默认值。显式选择会随任务保留，轮次结束后可用 `codex_send` 更换。切换模型时省略等级，会按新模型重新选择。任务状态会返回 Codex 确认的 `model` 和 `reasoningEffort`。显式指定的模型或等级不可用时，该轮次会报错。
 
 MCP 与 Codex 保持连接时，任务可在 Gemini 对话交互期间继续运行。Gemini 主动查询结果；后台完成事件不会自动开启新的 Gemini 轮次。断线后读取已保存的任务状态，显式发送新指令才能恢复已有的 Codex 会话。
 
