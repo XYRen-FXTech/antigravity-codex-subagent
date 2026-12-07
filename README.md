@@ -27,10 +27,10 @@ Codex 使用本机的会话目录，因此桥接任务也可出现在 Codex 的�
 
 插件通过 Antigravity 的命令前钩子读取宿主为本次调用提供的 `workspacePaths`，也支持 MCP 客户端提供的 `roots/list`。项目外的目录须由用户确认或在本机配置中登记，确认只对该任务有效。如果客户端无法弹出确认，可先把目录加入 Antigravity 项目。独立任务的空目录保留在插件数据目录中，供后续轮次和读取产出使用。
 
-Codex 使用本地 ChatGPT 登录、`workspace-write` 与 `on-request`。合格的自动审查沿用本机 Codex 配置。需要真实用户处理的 Codex 动作会返回 `approval_required`，桥接器取消该请求并交给用户决定下一步。
+Codex 使用本地 ChatGPT 登录和 `workspace-write` 沙箱。新建和续跑的委派会话默认使用 `on-request` 与 Codex 原生「帮我批准」(`auto_review`)。插件按任务工作目录读取 Codex 配置，优先使用显式设置的 `approval_policy` 和 `approvals_reviewer`，组织策略由 Codex 执行。任务状态中的 `approvalsReviewer` 是 Codex 返回的实际审查模式。仍需用户处理的动作会返回 `approval_required`，桥接器取消该请求并交给用户决定下一步。
 
 写入范围重叠的项目一次只运行一个活动任务。插件数据目录保存任务范围、恢复信息和简短结果；Codex 自己管理会话和认证。
 
-每次 `codex_start` 或 `codex_send` 最多可以传四张主工作区内的参考图，每张至多 10 MiB。桥接器能接收至多 32 MiB 的单条 App Server 消息，包括内嵌的 Base64 图片事件。
+`codex_start.task` 和 `codex_send.message` 每次最多接受 48,000 个字符。每次调用还可以传四张主工作区内的参考图，每张至多 10 MiB。桥接器能接收至多 32 MiB 的单条 App Server 消息，包括内嵌的 Base64 图片事件。
 
 运行 `npm test` 可验证等待、追问、同会话续跑、权限受阻与取消。 [Antigravity 插件](https://antigravity.google/docs/build-plugins/) · [Codex App Server](https://learn.chatgpt.com/docs/app-server)

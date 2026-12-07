@@ -19,19 +19,23 @@ export function workspaceDecision(event, issue = issueWorkspaceContext) {
   return { decision: 'allow', overwrite }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
-  let output = { decision: 'allow' }
+export async function readWorkspaceDecision(stdin, issue = issueWorkspaceContext) {
   try {
     const chunks = []
     let size = 0
-    for await (const chunk of process.stdin) {
+    for await (const chunk of stdin) {
       size += chunk.length
-      if (size > 256 * 1024) throw new Error('Hook input is too large.')
+      // Antigravity can include a long prompt in both tool arguments and lastUserInput.
+      if (size > 1024 * 1024) throw new Error('Hook input is too large.')
       chunks.push(chunk)
     }
-    output = workspaceDecision(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+    return workspaceDecision(JSON.parse(Buffer.concat(chunks).toString('utf8')), issue)
   } catch {
     // The MCP still supports client roots and a temporary workspace fallback.
+    return { decision: 'allow' }
   }
-  process.stdout.write(JSON.stringify(output) + '\n')
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  process.stdout.write(JSON.stringify(await readWorkspaceDecision(process.stdin)) + '\n')
 }

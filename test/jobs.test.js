@@ -10,12 +10,16 @@ class FakeCodex extends EventEmitter {
   requests = []
   replies = []
   turn = 0
+  config = {}
 
   async initialize() {}
 
   async request(method, params) {
     this.requests.push({ method, params })
-    if (method === 'thread/start' || method === 'thread/resume') return { thread: { id: 'thread-a' }, modelProvider: 'openai' }
+    if (method === 'config/read') return { config: this.config }
+    if (method === 'thread/start' || method === 'thread/resume') return {
+      thread: { id: 'thread-a' }, modelProvider: 'openai', approvalsReviewer: params.approvalsReviewer ?? 'user',
+    }
     if (method === 'turn/start') {
       this.turn += 1
       const turn = { id: 'turn-' + this.turn, status: 'inProgress' }
@@ -68,6 +72,10 @@ async function running(jobs, task = 'Add the requested text.') {
 test('return immediately, steer the active turn, and continue the same thread', async t => {
   const { jobs, peer } = fixture(t)
   const task = await running(jobs)
+  assert.equal(task.approvalsReviewer, 'auto_review')
+  const config = peer.requests.find(item => item.method === 'thread/start').params
+  assert.equal(config.approvalsReviewer, 'auto_review')
+  assert.equal(config.approvalPolicy, 'on-request')
   await jobs.send({ task_id: task.id, message: 'Use the revised design.' })
   assert.deepEqual(peer.requests.at(-1), {
     method: 'turn/steer', params: {
@@ -86,7 +94,28 @@ test('return immediately, steer the active turn, and continue the same thread', 
   assert.equal(result.summary, 'Ready for review.')
   await jobs.send({ task_id: task.id, message: 'Apply the next revision.' })
   await jobs.wait({ task_id: task.id, wait_ms: 100 })
-  assert.equal(peer.requests.find(item => item.method === 'thread/resume').params.threadId, 'thread-a')
+  const resumed = peer.requests.find(item => item.method === 'thread/resume').params
+  assert.equal(resumed.threadId, 'thread-a')
+  assert.equal(resumed.approvalsReviewer, 'auto_review')
+})
+
+test('respect the configured reviewer at task startup and re-read it on resume', async t => {
+  const { jobs, peer } = fixture(t)
+  peer.config.approvals_reviewer = 'user'
+  peer.config.approval_policy = 'never'
+  const task = await running(jobs)
+  assert.equal(task.approvalsReviewer, 'user')
+  const request = peer.requests.find(item => item.method === 'thread/start').params
+  assert.equal(request.approvalsReviewer, 'user')
+  assert.equal(request.approvalPolicy, 'never')
+  assert.equal(request.sandbox, 'workspace-write')
+  peer.complete()
+
+  peer.config.approvals_reviewer = 'auto_review'
+  await jobs.send({ task_id: task.id, message: 'Continue the task.' })
+  const resumed = await jobs.wait({ task_id: task.id, wait_ms: 100 })
+  assert.equal(resumed.approvalsReviewer, 'auto_review')
+  assert.equal(peer.requests.find(item => item.method === 'thread/resume').params.approvalsReviewer, 'auto_review')
 })
 
 test('a second connection cannot start an overlapping write task', async t => {

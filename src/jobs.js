@@ -274,7 +274,14 @@ export class Jobs {
       const peer = await this.#connection()
       job.peer = peer
       if (job.cancelRequested) return this.#finish(job, 'cancelled')
-      const config = { cwd: job.state.workspace, modelProvider: 'openai', sandbox: 'workspace-write', approvalPolicy: 'on-request' }
+      const cwd = job.state.workspace
+      const { config: local } = await peer.request('config/read', { cwd, includeLayers: false }).catch(() => ({}))
+      if (!job.release || job.cancelRequested) return this.#finish(job, 'cancelled')
+      const config = {
+        cwd, modelProvider: 'openai', sandbox: 'workspace-write', approvalPolicy: local?.approval_policy ?? 'on-request',
+        // If settings could not be read, keep the server's existing reviewer selection.
+        approvalsReviewer: local ? local.approvals_reviewer ?? 'auto_review' : undefined,
+      }
       const opened = resume
         ? await peer.request('thread/resume', { ...config, threadId: job.state.threadId, excludeTurns: true })
         : await peer.request('thread/start', config)
@@ -285,7 +292,7 @@ export class Jobs {
       if (opened.modelProvider !== 'openai') throw new Error('Codex did not select its OpenAI provider.')
       if (!job.release) return
       this.#threads.set(threadId, job)
-      this.#update(job, { threadId })
+      this.#update(job, { threadId, approvalsReviewer: opened.approvalsReviewer })
       if (job.cancelRequested) return this.#finish(job, 'cancelled')
       const turnWorkspaces = job.state.turnWorkspaces
       job.gitBefore = new Map(turnWorkspaces.map(path => [path, gitState(path)]))

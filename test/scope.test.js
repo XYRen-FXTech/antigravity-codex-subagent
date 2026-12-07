@@ -2,11 +2,12 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import { authorizeScope, projectRoots, startScope } from '../src/scope.js'
 import { issueWorkspaceContext, takeWorkspaceContext } from '../src/workspace-context.js'
-import { workspaceDecision } from '../src/workspace-hook.js'
+import { readWorkspaceDecision, workspaceDecision } from '../src/workspace-hook.js'
 
 test('use native MCP project directories and require explicit elicitation for external paths', async t => {
   const temp = realpathSync(mkdtempSync(join(tmpdir(), 'codex-scope-test-')))
@@ -86,4 +87,21 @@ test('Antigravity host metadata supplies all mounted roots through a one-use ref
   } } }, issue).overwrite.Arguments
   assert.equal(lazy.message, 'Follow up')
   assert.deepEqual(takeWorkspaceContext('codex_send', lazy.workspace_context, store), roots)
+})
+
+test('the Antigravity hook keeps the project scope when a long instruction appears twice', async () => {
+  const message = '测'.repeat(48_000)
+  const roots = [tmpdir()]
+  const payload = Buffer.from(JSON.stringify({
+    hookEventName: 'PreToolUse', workspacePaths: roots, lastUserInput: message,
+    toolCall: { name: 'mcp_codex-subagent_worker_codex_send', args: { message } },
+  }))
+  assert(payload.length > 256 * 1024)
+  const input = Readable.from([payload.subarray(0, 65000), payload.subarray(65000)])
+  const decision = await readWorkspaceDecision(input, (tool, paths) => {
+    assert.equal(tool, 'codex_send')
+    assert.deepEqual(paths, roots)
+    return 'test-context'
+  })
+  assert.deepEqual(decision, { decision: 'allow', overwrite: { workspace_context: 'test-context' } })
 })
