@@ -8,7 +8,7 @@ import { takeWorkspaceContext } from './workspace-context.js'
 
 const config = settings()
 const jobs = new Jobs(config)
-const server = new McpServer({ name: 'antigravity-codex-subagent', version: '0.2.6' })
+const server = new McpServer({ name: 'antigravity-codex-subagent', version: '0.2.7' })
 const taskId = z.string().uuid().describe('Task ID returned by codex_start.')
 const images = z.array(z.string().min(1).max(320)).max(4).optional()
   .describe('Optional workspace-relative image paths for this instruction.')

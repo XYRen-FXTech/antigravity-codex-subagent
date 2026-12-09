@@ -1,6 +1,8 @@
 # Antigravity Codex Subagent
 
-在 Antigravity 中把实现任务交给本机 Codex。Gemini 负责讨论需求、设计与验收；Codex 在后台改代码和测试。桌面版通过插件开关管理，底层使用本地 stdio MCP 和官方 Codex App Server。
+Gemini 负责需求讨论、视觉设计、资料梳理和验收，Codex 负责代码实现与测试。常规后端开发优先用 Sol，复杂系统、数学和算法攻坚优先用 Astra。插件从当前 Codex 账号的可用模型中选取相应版本，也支持用户指定模型和推理等级。
+
+桌面版通过插件开关管理，底层使用本地 stdio MCP 和官方 Codex App Server。
 
 ## 安装
 

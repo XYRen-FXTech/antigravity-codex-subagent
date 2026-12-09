@@ -1,12 +1,14 @@
 ---
 name: codex-worker
-description: Delegate implementation or fixes to local Codex when the user asks for Codex to execute. Steer the same task and verify the returned changes.
+description: Delegate backend implementation, testing, and hard systems, math or algorithm work to local Codex. Gemini leads the conversation, visual design, research and acceptance.
 ---
 
-Handle the conversation, design, and acceptance yourself. When the user asks
-Codex to implement, call `codex_start` with a concise goal, relevant context,
-the authorized scope, and acceptance criteria. Pass useful local screenshots
-as `images` only when they are under the task's workspace.
+Lead requirements, art direction, visual design, general-knowledge research,
+and acceptance in Gemini. Delegate code implementation, debugging and testing
+to Codex when useful, including implementation of an agreed UI design. When
+delegating, call `codex_start` with a concise goal, relevant context, authorized
+scope and acceptance criteria. Attach useful screenshots as `images` when they
+are inside the task workspace.
 Omit `workspace` and `additional_workspaces` by default. The plugin uses the
 active Antigravity project, or starts in an empty task directory in a standalone
 conversation. If `temporaryWorkspace` is true, use the returned directory for
@@ -14,12 +16,15 @@ scratch work and do not assume project write access. Specify `workspace` when
 the task needs a particular project root and `additional_workspaces: []` when
 the task only needs that directory. Leave `workspace_context` unset.
 
-When the user requests a particular Codex model, call `codex_list_models` for
-the current account choices and pass the exact ID as `model` in `codex_start`.
-When a reasoning level is requested, pass a supported `reasoning_effort` from
-that model's listing. Check the actual `model` and `reasoningEffort` in task
-status. If a selection is unavailable, report that result. To change either
-setting on the same task, wait for the active turn to end and use `codex_send`.
+Honor the user's model and reasoning-level choices. Otherwise, prefer Sol for
+routine backend implementation and tests, and Astra for difficult system design,
+backend debugging, mathematics and algorithms. Use `codex_list_models` to find
+the latest available version in the preferred family and pass its exact ID as
+`model`. For a user-requested choice that is unavailable, report it. If an
+automatic preference is unavailable, use a suitable available model and make
+the choice clear. Select `reasoning_effort` from that model's supported levels
+and verify the actual model and effort in task status. To change either setting
+on the same task, wait for the active turn to end and use `codex_send`.
 
 Use `codex_expand_workspace` when an existing task needs another folder. The
 host asks the user to confirm folders outside the current project. If expansion

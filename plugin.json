@@ -2,6 +2,6 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "codex-subagent",
   "displayName": "Codex Subagent",
-  "description": "Delegate implementation to local Codex, steer live turns, and retrieve scoped results.",
-  "version": "0.2.6"
+  "description": "Let Gemini lead requirements, design, and research while local Codex implements and tests. Use Sol for routine coding and Astra for hard systems, math, and algorithms.",
+  "version": "0.2.7"
 }
