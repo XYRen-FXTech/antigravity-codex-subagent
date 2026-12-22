@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -21,7 +21,7 @@ class FakeCodex extends EventEmitter {
     if (method === 'config/read') return { config: this.config }
     if (method === 'model/list') return { data: this.catalog, nextCursor: null }
     if (method === 'thread/start' || method === 'thread/resume') return {
-      thread: { id: 'thread-a' }, modelProvider: 'openai', approvalsReviewer: params.approvalsReviewer ?? 'user',
+      thread: { id: 'thread-a', ephemeral: Boolean(params.ephemeral) }, modelProvider: 'openai', approvalsReviewer: params.approvalsReviewer ?? 'user',
       model: params.model ?? this.catalog[0].model, reasoningEffort: params.config?.model_reasoning_effort ?? 'xhigh',
     }
     if (method === 'turn/start') {
@@ -62,8 +62,8 @@ function fixture(t) {
   return { root, config, peer, jobs }
 }
 
-async function running(jobs, task = 'Add the requested text.') {
-  const started = jobs.start({ task })
+async function running(jobs, persist = true) {
+  const started = jobs.start({ task: 'Add the requested text.', persist })
   assert.equal(started.status, 'starting')
   let update = started
   while (update.status === 'starting') {
@@ -132,7 +132,7 @@ test('model discovery refreshes from Codex and an explicit choice survives resum
   const { models } = await jobs.listModels()
   assert.deepEqual(models.map(entry => entry.model), ['gpt-6.2-sol', future])
   assert.deepEqual(models[1].supportedReasoningEfforts, ['medium', 'high'])
-  let task = jobs.start({ task: 'Use the selected model.', model: future })
+  let task = jobs.start({ task: 'Use the selected model.', model: future, persist: true })
   while (task.status === 'starting') task = await jobs.wait({ task_id: task.id, after: task.cursor, wait_ms: 100 })
   assert.equal(task.status, 'running')
   assert.equal(task.model, future)
@@ -205,6 +205,107 @@ test('requests for human approval are surfaced and never accepted automatically'
   const status = await jobs.wait({ task_id: first.id })
   assert.equal(status.status, 'approval_required')
   assert.equal(status.reason, 'Network access requested.')
+})
+
+test('default ephemeral turns use one live thread, then release it and erase the result', async t => {
+  const { jobs, peer, config } = fixture(t)
+  const start = jobs.start({ task: 'Use an in-memory chat.' })
+  const task = { task_id: start.id }
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(peer.requests.find(request => request.method === 'thread/start').params.ephemeral, true)
+  await assert.rejects(jobs.delete(task), /still active/)
+  peer.complete()
+  await jobs.send({ ...task, message: 'Continue.', reasoning_effort: 'low' })
+  await new Promise(resolve => setImmediate(resolve))
+  const turns = peer.requests.filter(request => request.method === 'turn/start')
+  assert.equal(turns.length, 2)
+  assert.equal(turns[1].params.threadId, turns[0].params.threadId)
+  assert.equal(turns[1].params.effort, 'low')
+  assert.equal(peer.requests.some(request => request.method === 'thread/resume'), false)
+  peer.item({ type: 'agentMessage', text: 'Task result' })
+  peer.complete()
+  const deleted = await jobs.delete(task)
+  assert.equal(deleted.deleted, true)
+  assert.equal(deleted.summary, undefined)
+  assert.equal(deleted.threadId, undefined)
+  assert.equal(peer.requests.at(-1).method, 'thread/unsubscribe')
+  assert.deepEqual(await jobs.delete(task), deleted)
+  assert.deepEqual(await new Jobs(config).wait(task), deleted)
+  await assert.rejects(jobs.send({ ...task, message: 'Continue.' }), /closed/)
+})
+
+test('a lost ephemeral session cannot be silently recreated or resumed on disk', async t => {
+  const { jobs, peer, config } = fixture(t)
+  const start = await running(jobs, false)
+  const task = { task_id: start.id }
+  peer.complete()
+  const other = new Jobs(config, () => assert.fail('Never reopen an ephemeral chat.'))
+  await assert.rejects(other.send({ ...task, message: 'Continue.' }), /original live MCP/)
+  await assert.rejects(other.delete(task), /original MCP/)
+  peer.close()
+  await assert.rejects(jobs.send({ ...task, message: 'Continue.' }), /original live MCP/)
+  assert.equal((await jobs.delete(task)).deleted, true)
+})
+
+test('legacy close keeps an ephemeral task summary without adding an archive', async t => {
+  const { jobs, peer } = fixture(t)
+  const task = await running(jobs, false)
+  peer.item({ type: 'agentMessage', text: 'Save only this summary.' })
+  peer.complete()
+  const closed = await jobs.archive({ task_id: task.id })
+  assert.equal(closed.closed, true)
+  assert.equal(closed.archived, false)
+  assert.equal(closed.summary, 'Save only this summary.')
+  assert.equal(peer.requests.at(-1).method, 'thread/unsubscribe')
+  assert.equal((await jobs.delete({ task_id: task.id })).deleted, true)
+  assert(!peer.requests.some(item => ['thread/archive', 'thread/delete'].includes(item.method)))
+})
+
+test('legacy saved chats require matching Codex ownership and cannot be deleted while active', async t => {
+  const { jobs, peer, config, root } = fixture(t)
+  const start = await running(jobs)
+  const task = { task_id: start.id }
+  await assert.rejects(jobs.delete(task), /still active/)
+  peer.complete()
+  const file = join(config.dataDir, start.id + '.json')
+  const legacy = JSON.parse(readFileSync(file, 'utf8'))
+  delete legacy.ephemeral
+  legacy.archived = true
+  writeFileSync(file, JSON.stringify(legacy))
+  const read = { id: 'thread-a', ephemeral: false, cwd: root, originator: 'desktop', status: { type: 'idle' } }
+  const request = peer.request.bind(peer)
+  peer.request = (method, params) => method === 'thread/read' ? { thread: read } : request(method, params)
+  await assert.rejects(jobs.delete(task), /verify/)
+  read.originator = 'antigravity_codex_subagent'
+  read.status.type = 'active'
+  await assert.rejects(jobs.delete(task), /idle/)
+  assert(!peer.requests.some(item => item.method === 'thread/delete'))
+  read.status.type = 'notLoaded'
+  assert.equal((await jobs.delete(task)).deleted, true)
+  assert.deepEqual(peer.requests.at(-1), { method: 'thread/delete', params: { threadId: 'thread-a' } })
+  assert.equal(peer.requests.some(item => item.method === 'thread/archive'), false)
+})
+
+test('a lost delete response is reconciled on retry without another delete', async t => {
+  const { jobs, peer, root } = fixture(t)
+  const state = await running(jobs)
+  peer.complete()
+  let deletions = 0
+  peer.request = async (method, params) => {
+    if (method === 'thread/read' && !deletions) return { thread: { id: state.threadId, cwd: root, ephemeral: false,
+      originator: 'antigravity_codex_subagent', status: { type: 'idle' } } }
+    if (method === 'thread/list') {
+      assert.deepEqual(params.includedThreadIds, [state.threadId])
+      return { data: [] }
+    }
+    if (method === 'thread/delete') deletions++
+    throw new Error('Lost reply.')
+  }
+  const task = { task_id: state.id }
+  await assert.rejects(jobs.delete(task), /Lost reply/)
+  await assert.rejects(jobs.send({ ...task, message: 'Another turn' }), /pending/)
+  assert.equal((await jobs.delete(task)).deleted, true)
+  assert.equal(deletions, 1)
 })
 
 test('only an explicit close archives an idle task and leaves its result available across connections', async t => {

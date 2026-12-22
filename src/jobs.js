@@ -3,7 +3,7 @@ import { EventEmitter, once } from 'node:events'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import lockfile from 'proper-lockfile'
-import { AppServer } from './app-server.js'
+import { AppServer, originator } from './app-server.js'
 import { inside, taskInput, workspaceFor, workspaceList } from './config.js'
 import { changesBetween, gitState } from './git-state.js'
 import { WorkspaceLeases } from './leases.js'
@@ -60,13 +60,14 @@ export class Jobs {
     })) }
   }
 
-  start({ workspace, task, images, model, reasoning_effort: effort, additional_workspaces = [], temporary = false }, scope = { roots: this.config.roots }) {
+  start({ workspace, task, images, model, reasoning_effort: effort, additional_workspaces = [], temporary = false, persist = false }, scope = { roots: this.config.roots }) {
     const root = workspaceFor(scope.roots, workspace)
     const workspaces = this.#validatePlan([root, ...additional_workspaces], scope)
     const input = taskInput(root, task, images)
     const job = {
       state: {
         id: randomUUID(), workspace: root, status: 'starting', cursor: 0,
+        ephemeral: !persist, ownerPid: persist ? undefined : process.pid,
         requestedModel: model, requestedReasoningEffort: effort,
         workspaces, approvedWorkspaces: scope.approved ?? [], temporaryWorkspace: temporary, changedFiles: [], checks: [],
       },
@@ -180,29 +181,102 @@ export class Jobs {
   }
 
   async archive({ task_id }) {
-    const unlock = this.#lockTask(task_id)
+    return this.#finalize(task_id, false)
+  }
+
+  async delete({ task_id }) {
+    return this.#finalize(task_id, true)
+  }
+
+  async #finalize(taskId, remove) {
+    const unlock = this.#lockTask(taskId)
     try {
-      const job = this.#get(task_id)
-      if (job.state.archived) return { ...job.state }
-      if (job.release || this.leases.active(job.state.leaseId)) {
-        throw new Error('This Codex task is still active. Wait or cancel it before archiving.')
+      const job = this.#get(taskId)
+      const { threadId, ephemeral, archived, closed, deleted } = job.state
+      if (job.state.deletePending && !remove) throw new Error('Cleanup is pending. Retry codex_delete.')
+      if (deleted || (!remove && (archived || closed))) return { ...job.state }
+      if (job.release || this.leases.active(job.state.leaseId) || active.has(job.state.status)) {
+        throw new Error('This Codex task is still active. Wait or cancel it before cleanup.')
       }
-      const { threadId } = job.state
-      if (!threadId) throw new Error('This task did not create a Codex conversation.')
-      const peer = await this.#connection()
-      try {
-        await peer.request('thread/archive', { threadId })
-      } catch (error) {
-        // Codex can reject a retry if a previous call already moved the rollout.
-        const stored = await this.#connection().then(connection => connection.request('thread/read', { threadId })).catch(() => undefined)
-        const thread = stored?.thread
-        if (thread?.id !== threadId || typeof thread.path !== 'string'
-          || basename(dirname(thread.path)) !== 'archived_sessions') throw error
+      if (ephemeral && !closed && threadId) {
+        const owner = this.#local.get(taskId)
+        if (owner?.peer && owner.state.threadId === threadId) {
+          await owner.peer.request('thread/unsubscribe', { threadId })
+          owner.peer = undefined
+        } else if (!owner && job.state.ownerPid) {
+          try {
+            process.kill(job.state.ownerPid, 0)
+            throw new Error('Close the in-memory task on its original MCP connection.')
+          } catch (error) {
+            if (error.code !== 'ESRCH') throw error
+          }
+        }
+      } else if (!ephemeral && threadId) {
+        if (remove) await this.#deleteSaved(job)
+        else await this.#archiveSaved(threadId)
+      } else if (!remove && !threadId) {
+        throw new Error('This task did not create a Codex conversation.')
       }
-      this.#update(job, { archived: true }, true)
+      if (remove) {
+        // Keep only an idempotency receipt. A stale task must never be replayed.
+        job.state = { id: taskId, cursor: job.state.cursor, status: 'deleted', deleted: true }
+      } else {
+        job.state.closed = true
+        job.state.archived = !ephemeral
+      }
+      this.#update(job, {}, true)
+      this.#local.delete(taskId)
       return { ...job.state }
     } finally {
       unlock()
+    }
+  }
+
+  async #deleteSaved(job) {
+    const { threadId, workspace } = job.state
+    const peer = await this.#connection()
+    let thread
+    try {
+      thread = (await peer.request('thread/read', { threadId })).thread
+    } catch (error) {
+      // A previous delete can succeed even if its response or the receipt was lost.
+      if (!job.state.deletePending) throw error
+      for (const archived of [false, true]) {
+        const page = await peer.request('thread/list', { includedThreadIds: [threadId], archived })
+        if (page.data.length || page.nextCursor) throw error
+      }
+      return
+    }
+    if (thread?.id !== threadId || thread.ephemeral !== false || thread.originator !== originator
+      || thread.parentThreadId || thread.forkedFromId || typeof thread.cwd !== 'string'
+      || relative(thread.cwd, workspace) !== '') {
+      throw new Error('Could not verify this chat was created by Codex Subagent for this workspace.')
+    }
+    if (!['idle', 'notLoaded', 'systemError'].includes(thread.status?.type)) {
+      throw new Error('Codex has not confirmed that the chat is idle.')
+    }
+    this.#update(job, { deletePending: true }, true)
+    try {
+      await peer.request('thread/delete', { threadId })
+    } catch (error) {
+      if (error.code === -32601) {
+        this.#update(job, { deletePending: undefined }, true)
+        throw new Error('This Codex version does not support thread/delete. Update Codex or use codex_close to retain the result.')
+      }
+      throw error
+    }
+  }
+
+  async #archiveSaved(threadId) {
+    const peer = await this.#connection()
+    try {
+      await peer.request('thread/archive', { threadId })
+    } catch (error) {
+      // Codex can reject a retry if a previous call already moved the rollout.
+      const stored = await this.#connection().then(connection => connection.request('thread/read', { threadId })).catch(() => undefined)
+      const thread = stored?.thread
+      if (thread?.id !== threadId || typeof thread.path !== 'string'
+        || basename(dirname(thread.path)) !== 'archived_sessions') throw error
     }
   }
 
@@ -237,7 +311,12 @@ export class Jobs {
 
   #unarchivedTask(id) {
     const job = this.#get(id)
+    if (job.state.deletePending) throw new Error('Cleanup is pending. Retry codex_delete.')
     if (job.state.archived) throw new Error('This Codex task has been archived. Start a new task to continue working.')
+    if (job.state.closed || job.state.deleted) throw new Error('This Codex task is closed. Start a new task.')
+    if (job.state.ephemeral && !job.release && !this.#local.get(id)?.peer) {
+      throw new Error('This in-memory chat requires its original live MCP connection. Start a new task if the connection ended.')
+    }
     return job
   }
 
@@ -252,13 +331,16 @@ export class Jobs {
       if (local) return local
       throw new Error('Task ID was not found.')
     }
+    if (state.id !== id) throw new Error('Invalid task record.')
+    if (state.deleted) return { state }
     state.workspaces ??= [state.workspace]
     state.approvedWorkspaces ??= []
     if (active.has(state.status) && !this.leases.active(state.leaseId)) {
       state.status = 'interrupted'
-      state.message = 'The original connection ended. Send a new instruction to resume its thread.'
+      state.message = state.ephemeral ? 'The in-memory chat ended. Start a new task.'
+        : 'The original connection ended. Send a new instruction to resume its thread.'
     }
-    return { state }
+    return { state, peer: state.ephemeral ? local?.peer : undefined }
   }
 
   #update(job, changes = {}, requirePersistence = false) {
@@ -272,7 +354,7 @@ export class Jobs {
     } catch {
       job.state.message = 'Could not persist the current task status.'
       try { rmSync(temp, { force: true }) } catch {}
-      if (requirePersistence) throw new Error('Codex archived the conversation, but the plugin could not save the new task status. Retry codex_close.')
+      if (requirePersistence) throw new Error('Could not save the cleanup result. Retry the same cleanup operation.')
     }
     this.#events.emit(job.state.id)
   }
@@ -282,7 +364,7 @@ export class Jobs {
     if (job.state.threadId) this.#threads.delete(job.state.threadId)
     const release = job.release
     job.release = undefined
-    job.peer = undefined
+    if (!job.state.ephemeral) job.peer = undefined
     job.cancelRequested = false
     this.#update(job, { status, reason, message: undefined })
     try { release() } catch {}
@@ -299,7 +381,10 @@ export class Jobs {
       this.#peer = undefined
       this.#ready = undefined
       for (const job of this.#local.values()) {
-        if (job.peer === peer) this.#finish(job, 'interrupted', reason)
+        if (job.peer === peer) {
+          job.peer = undefined
+          this.#finish(job, 'interrupted', reason)
+        }
       }
     })
     this.#ready = peer.initialize().then(() => peer, error => {
@@ -311,7 +396,9 @@ export class Jobs {
 
   async #open(job, input, resume, { model, effort }) {
     try {
-      const peer = await this.#connection()
+      const inMemoryTurn = resume && job.state.ephemeral
+      const peer = inMemoryTurn ? job.peer : await this.#connection()
+      if (!peer) throw new Error('This in-memory chat ended. Start a new task.')
       job.peer = peer
       if (job.cancelRequested) return this.#finish(job, 'cancelled')
       const cwd = job.state.workspace
@@ -332,30 +419,42 @@ export class Jobs {
         // If settings could not be read, keep the server's existing reviewer selection.
         approvalsReviewer: local ? local.approvals_reviewer ?? 'auto_review' : undefined,
       }
-      const opened = resume
-        ? await peer.request('thread/resume', { ...config, threadId: job.state.threadId, excludeTurns: true })
-        : await peer.request('thread/start', config)
-      const threadId = opened?.thread?.id
-      if (typeof threadId !== 'string' || (resume && threadId !== job.state.threadId)) {
-        throw new Error('Codex did not confirm the expected conversation.')
+      let threadId = job.state.threadId
+      let settings
+      if (inMemoryTurn) {
+        // In-memory chats stay loaded. Send subsequent turns on the original connection.
+        if (!selected) validateEffort(catalog.find(item => item.model === job.state.model), effort)
+        settings = { model: model ?? job.state.model, reasoningEffort: selectedEffort ?? job.state.reasoningEffort,
+          approvalsReviewer: config.approvalsReviewer ?? job.state.approvalsReviewer }
+      } else {
+        const opened = resume
+          ? await peer.request('thread/resume', { ...config, threadId, excludeTurns: true })
+          : await peer.request('thread/start', { ...config, ephemeral: job.state.ephemeral })
+        if (typeof opened?.thread?.id !== 'string' || (resume && opened.thread.id !== threadId)) {
+          throw new Error('Codex did not confirm the expected conversation.')
+        }
+        threadId = opened.thread.id
+        if (job.state.ephemeral && opened.thread.ephemeral !== true) {
+          throw new Error('Codex did not confirm an in-memory chat. Update Codex or explicitly choose persist: true.')
+        }
+        if (opened.modelProvider !== 'openai') throw new Error('Codex did not select its OpenAI provider.')
+        if (model && opened.model !== model) throw new Error(`Codex did not select the requested model ${model}.`)
+        if (!selected) validateEffort(catalog.find(item => item.model === opened.model), effort)
+        if (effort && opened.reasoningEffort !== effort) throw new Error(`Codex did not select the requested reasoning level ${effort}.`)
+        settings = { model: opened.model, reasoningEffort: opened.reasoningEffort, approvalsReviewer: opened.approvalsReviewer }
       }
-      if (opened.modelProvider !== 'openai') throw new Error('Codex did not select its OpenAI provider.')
-      if (model && opened.model !== model) throw new Error(`Codex did not select the requested model ${model}.`)
-      if (!selected) validateEffort(catalog.find(item => item.model === opened.model), effort)
-      if (effort && opened.reasoningEffort !== effort) throw new Error(`Codex did not select the requested reasoning level ${effort}.`)
       if (!job.release) return
       this.#threads.set(threadId, job)
-      this.#update(job, {
-        threadId, requestedModel: model, requestedReasoningEffort: effort, model: opened.model, reasoningEffort: opened.reasoningEffort,
-        approvalsReviewer: opened.approvalsReviewer,
-      })
+      this.#update(job, { threadId, requestedModel: model, requestedReasoningEffort: effort, ...settings })
       if (job.cancelRequested) return this.#finish(job, 'cancelled')
       const turnWorkspaces = job.state.turnWorkspaces
       job.gitBefore = new Map(turnWorkspaces.map(path => [path, gitState(path)]))
       const sandboxPolicy = turnWorkspaces.length > 1
         ? { type: 'workspaceWrite', writableRoots: turnWorkspaces, networkAccess: false }
         : undefined
-      const started = await peer.request('turn/start', { threadId, input, sandboxPolicy })
+      const overrides = inMemoryTurn ? { model, effort: selectedEffort, approvalPolicy: config.approvalPolicy,
+        approvalsReviewer: config.approvalsReviewer } : {}
+      const started = await peer.request('turn/start', { threadId, input, sandboxPolicy, ...overrides })
       if (job.release && !job.state.turnId && started?.turn?.status === 'inProgress') {
         this.#update(job, { turnId: started.turn.id, status: 'running' })
         if (job.cancelRequested) void this.#interrupt(job)

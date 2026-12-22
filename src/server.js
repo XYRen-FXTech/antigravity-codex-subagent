@@ -8,7 +8,7 @@ import { takeWorkspaceContext } from './workspace-context.js'
 
 const config = settings()
 const jobs = new Jobs(config)
-const server = new McpServer({ name: 'antigravity-codex-subagent', version: '0.2.7' })
+const server = new McpServer({ name: 'antigravity-codex-subagent', version: '0.3.0' })
 const taskId = z.string().uuid().describe('Task ID returned by codex_start.')
 const images = z.array(z.string().min(1).max(320)).max(4).optional()
   .describe('Optional workspace-relative image paths for this instruction.')
@@ -30,7 +30,9 @@ function approve(extra, project, requested, previouslyApproved) {
 }
 
 function tool(name, description, inputSchema, handler, readOnly = false) {
-  server.registerTool(name, { description, inputSchema, annotations: { readOnlyHint: readOnly } },
+  const annotations = { readOnlyHint: readOnly }
+  if (name === 'codex_delete') annotations.destructiveHint = true
+  server.registerTool(name, { description, inputSchema, annotations },
     async (args, extra) => {
       try {
         const result = await handler(args, extra)
@@ -42,9 +44,10 @@ function tool(name, description, inputSchema, handler, readOnly = false) {
 }
 
 tool('codex_list_models', 'List models and supported reasoning levels currently available to the signed-in Codex account.', {}, () => jobs.listModels(), true)
-tool('codex_start', 'Start a local Codex task in the active project or in a temporary directory if no project is available. Returns a task ID immediately.',
+tool('codex_start', 'Start a Codex task in the active project or a temporary directory. Defaults to an in-memory chat. Keep the task ID and call codex_delete after final acceptance.',
   { workspace: z.string().min(1).max(768).optional().describe('Primary absolute directory. Omit to use the active project or start without a project.'),
     additional_workspaces: directories.optional().describe('Additional absolute directories. Defaults to the other active project roots. Pass [] for only the primary root.'),
+    persist: z.boolean().optional().describe('Choose true only when the chat must survive an MCP restart or be archived. A saved chat may appear in Codex.'),
     task: prompt.describe('Goal, relevant context, scope, and acceptance criteria.'), images, model, reasoning_effort, workspace_context },
   async (args, extra) => {
     const project = await currentProject('codex_start', args, extra)
@@ -72,7 +75,9 @@ tool('codex_wait', 'Get task status or briefly wait for an update. Use the retur
   (args, extra) => jobs.wait(args, extra.signal), true)
 tool('codex_cancel', 'Interrupt the current Codex turn while keeping its thread and edits for inspection.',
   { task_id: taskId }, args => jobs.cancel(args))
-tool('codex_close', 'Explicitly finish an idle Codex task and archive its conversation. Use after accepting its result or deciding no further work is needed.',
+tool('codex_delete', 'After final acceptance, permanently delete this idle task’s Codex chat and its spawned descendants, or release its in-memory chat. Clears the saved task result. Workspace files stay in place.',
+  { task_id: taskId }, args => jobs.delete(args))
+tool('codex_close', 'Keep an idle task’s result. Archives a persisted chat or releases an in-memory chat. Prefer codex_delete for finished tasks that need no retention.',
   { task_id: taskId }, args => jobs.archive(args))
 
 const transport = new StdioServerTransport()

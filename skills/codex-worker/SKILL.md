@@ -9,6 +9,11 @@ to Codex when useful, including implementation of an agreed UI design. When
 delegating, call `codex_start` with a concise goal, relevant context, authorized
 scope and acceptance criteria. Attach useful screenshots as `images` when they
 are inside the task workspace.
+
+Use the default in-memory chat for ordinary work. Follow up through the same
+MCP connection. Set `persist: true` at startup only when the task needs to survive
+a restart or the user asks to retain its chat. Persisted chats can appear in Codex.
+
 Omit `workspace` and `additional_workspaces` by default. The plugin uses the
 active Antigravity project, or starts in an empty task directory in a standalone
 conversation. If `temporaryWorkspace` is true, use the returned directory for
@@ -44,7 +49,11 @@ turn as a result to verify. Inspect the changed files, run appropriate checks,
 and report exactly what passed or still needs work. Keep implementation changes
 in the Codex workspace so two executors do not edit the same files.
 
-Once you have accepted a task's result and decided it needs no further turns,
-explicitly call `codex_close` with its task ID to archive the Codex conversation.
-Leave it open while you may need follow-up. For an active task, wait for it to
-end or use `codex_cancel` if the user wants to stop it first.
+After verifying the result and deciding that no further turns are needed,
+save any useful conclusions in your response or work product, then call
+`codex_delete` for that task ID. This releases an in-memory chat or permanently
+deletes a saved chat and its Codex descendants, and clears the task result.
+Keep the task open while follow-up is possible. If the user wants to retain
+the result, use `codex_close` to keep the result and archive a saved chat.
+Limit cleanup to tasks you were assigned to manage. Wait for active work to
+end before cleanup. Use `codex_cancel` only if the user wants to stop the work.

@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events'
 
 // App Server notifications may embed an entire image as Base64.
 const maxFrameBytes = 32 * 1024 * 1024
+export const originator = 'antigravity_codex_subagent'
 
 export class AppServer extends EventEmitter {
   #child
@@ -16,7 +17,7 @@ export class AppServer extends EventEmitter {
     super()
     const env = { ...process.env }
     for (const name of Object.keys(env)) {
-      if (/^(OPENAI_API_KEY|CODEX_API_KEY)$/i.test(name)) delete env[name]
+      if (/^(OPENAI_API_KEY|CODEX_API_KEY|CODEX_INTERNAL_ORIGINATOR_OVERRIDE|CODEX_THREAD_ID)$/i.test(name)) delete env[name]
     }
     this.#child = launch(executable, ['app-server', '--listen', 'stdio://'], {
       env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
@@ -29,7 +30,7 @@ export class AppServer extends EventEmitter {
 
   async initialize() {
     await this.request('initialize', {
-      clientInfo: { name: 'antigravity_codex_subagent', title: 'Antigravity Codex Subagent', version: '0.2.7' },
+      clientInfo: { name: originator, title: 'Antigravity Codex Subagent', version: '0.3.0' },
     })
     this.#write({ method: 'initialized' })
     const result = await this.request('account/read', { refreshToken: false })
@@ -106,8 +107,11 @@ export class AppServer extends EventEmitter {
           if (!pending) continue
           this.#pending.delete(message.id)
           clearTimeout(pending.timer)
-          if (message.error) pending.reject(new Error('Codex rejected an App Server request (' + message.error.code + ').'))
-          else pending.resolve(message.result)
+          if (message.error) {
+            const error = new Error('Codex rejected an App Server request (' + message.error.code + ').')
+            error.code = message.error.code
+            pending.reject(error)
+          } else pending.resolve(message.result)
         }
       } catch {
         this.close('Invalid Codex App Server response.')

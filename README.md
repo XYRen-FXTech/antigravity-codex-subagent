@@ -4,6 +4,8 @@ Gemini 负责需求讨论、视觉设计、资料梳理和验收，Codex 负责�
 
 桌面版通过插件开关管理，底层使用本地 stdio MCP 和官方 Codex App Server。
 
+默认使用临时会话，适合由 Gemini 派工、追问并验收的任务。Codex 在内存中维护这些会话，常用和已归档列表都不会增加记录。验收完毕且确定无需继续时，主 Agent 应先保存要用的结论，再调用 `codex_delete` 结束该任务。
+
 ## 安装
 
 需要 Node.js 22+、Antigravity，以及能运行 `codex app-server` 并已用 ChatGPT 登录的官方 Codex CLI。
@@ -20,13 +22,14 @@ Gemini 负责需求讨论、视觉设计、资料梳理和验收，Codex 负责�
 - `codex_expand_workspace` 为现有任务加入目录。正在运行的轮次继续使用原范围，下一次 `codex_send` 开启新轮次时采用新范围。
 - `codex_wait` 查询状态，或用返回的游标等待最多 20 秒。完成后返回文件、相关验证命令的退出状态和 Codex 摘要。
 - `codex_cancel` 中断当前轮次，保留已有改动和会话供核对。
-- `codex_close` 供主 Agent 验收后明确结束任务。它归档已停止的 Codex 会话，保留对话记录、任务结果和工作区文件。已归档任务仍可用 `codex_wait` 查看结果。若需要再派工，创建新任务。
+- `codex_delete` 接受 `codex_start` 返回的 `task_id`。它释放空闲的临时会话，或通过 Codex 的 `thread/delete` 永久删除由本插件创建的持久会话及其派生子会话。插件会清掉结果摘要与工作区信息，仅保留任务 ID、状态和游标以支持重复调用。工作区文件保留。
+- `codex_close` 用于保留任务结果。持久会话会被归档，临时会话会被释放。仍可通过 `codex_wait` 查看结果。运行中或等待审批的任务需先结束，才能清理。
 
 `codex_start.model` 接受模型列表中的 ID，例如 `gpt-6.2-astra`，并可用 `reasoning_effort` 指定该模型支持的等级。省略模型时使用本机 Codex 默认模型。选定模型但省略推理等级时，优先使用本机配置中该模型支持的等级，随后使用模型自身默认值。显式选择会随任务保留，轮次结束后可用 `codex_send` 更换。切换模型时省略等级，会按新模型重新选择。任务状态会返回 Codex 确认的 `model` 和 `reasoningEffort`。显式指定的模型或等级不可用时，该轮次会报错。
 
-MCP 与 Codex 保持连接时，任务可在 Gemini 对话交互期间继续运行。Gemini 主动查询结果；后台完成事件不会自动开启新的 Gemini 轮次。断线后读取已保存的任务状态，显式发送新指令才能恢复已有的 Codex 会话。
+MCP 与 Codex 保持连接时，任务可在 Gemini 对话交互期间继续运行。Gemini 主动查询结果。后台完成事件不会自动开启新的 Gemini 轮次。临时会话通过原连接连续追问。MCP 或 Codex 后端重启后仍可查询插件保存的任务状态，但无法恢复临时会话的上下文。
 
-Codex 使用本机的会话目录，因此桥接任务也可出现在 Codex 的常用对话列表。归档后可以在 Codex 的已归档对话里找到。默认活跃会话和归档目录分别是 `~/.codex/sessions` 和 `~/.codex/archived_sessions`，设置 `CODEX_HOME` 时使用相应目录。
+需要跨重启续跑或保留完整对话时，用 `codex_start` 的 `persist: true` 创建持久会话。这种会话可能显示在 Codex 侧栏。插件也支持旧版本创建的持久任务。对持久会话执行永久删除前会核实创建来源、会话 ID、工作目录和空闲状态。升级本身不会清理已有对话。若 Codex 版本缺少删除接口，请更新本机 Codex 后重试。
 
 ## 工作区和审批
 
