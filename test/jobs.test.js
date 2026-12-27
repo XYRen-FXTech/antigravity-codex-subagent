@@ -50,17 +50,80 @@ class FakeCodex extends EventEmitter {
   close() { this.emit('closed', 'Test disconnected.') }
 }
 
-function fixture(t) {
+function fixture(t, resources) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'antigravity-codex-test-')))
   const config = { roots: [root], dataDir: join(root, 'state'), executable: () => 'fixture' }
   const peer = new FakeCodex()
-  const jobs = new Jobs(config, () => peer)
+  const jobs = new Jobs(config, () => peer, resources)
   t.after(() => {
     jobs.close()
     rmSync(root, { recursive: true, force: true })
   })
   return { root, config, peer, jobs }
 }
+
+test('delivery is opt-in, holds cleanup until verification and passes saved paths to the next turn', async t => {
+  let calls = 0
+  let releaseTransfer
+  const gate = new Promise(resolve => { releaseTransfer = resolve })
+  const { root, jobs, peer, config } = fixture(t, () => [{
+    link: { uri: 'sediment://test-resource', name: 'sample.txt', size: 5, mimeType: 'text/plain' },
+    extension: '.txt',
+    async save(link, directory) {
+      calls++
+      await gate
+      const path = join(directory, link.name)
+      writeFileSync(path, 'hello')
+      return path
+    },
+  }])
+  const item = { type: 'mcpToolCall', server: 'codex_apps', status: 'completed' }
+  const first = await running(jobs, false)
+  const params = { task_id: first.id }
+  peer.item(item)
+  peer.complete()
+  assert.equal(calls, 0)
+  await jobs.send({ ...params, message: 'Return this file.', artifact_dir: '.cache/audio' })
+  await new Promise(resolve => setImmediate(resolve))
+  peer.item(item)
+  peer.item(item)
+  peer.item({ type: 'agentMessage', text: 'https://sdmnttest.oaiusercontent.com/secret-link sediment://private-file' })
+  peer.complete()
+  const waiting = await jobs.wait(params)
+  assert.equal(waiting.artifactStatus, 'saving')
+  assert.equal(waiting.status, 'running')
+  await assert.rejects(jobs.delete(params), /still active/)
+  await assert.rejects(jobs.send({ ...params, message: 'Steer' }), /starting or stopping/)
+  releaseTransfer()
+  await new Promise(resolve => setImmediate(resolve))
+  const saved = await jobs.wait(params)
+  assert.equal(saved.artifactStatus, 'saved')
+  assert.equal(saved.status, 'completed')
+  assert.equal(calls, 1)
+  assert.equal(readFileSync(join(root, saved.artifacts[0].path), 'utf8'), 'hello')
+  assert.doesNotMatch(readFileSync(join(config.dataDir, first.id + '.json'), 'utf8'), /secret-link|private-file|sediment:|oaiusercontent/)
+  await jobs.send({ ...params, message: 'Use the file.' })
+  await new Promise(resolve => setImmediate(resolve))
+  const next = peer.requests.findLast(req => req.method === 'turn/start')
+  assert(next.params.input.some(item => item.text?.includes(saved.artifacts[0].path)))
+  peer.item(item)
+  peer.complete()
+  assert.equal(calls, 1)
+  assert.equal((await jobs.wait(params)).artifactStatus, undefined)
+})
+
+test('an empty resource result cannot report success or leave its workspace locked', async t => {
+  const { jobs, peer } = fixture(t, () => [])
+  const task = jobs.start({ task: 'Retrieve a generated file.', artifact_dir: 'audio' })
+  await new Promise(resolve => setImmediate(resolve))
+  peer.item({ type: 'mcpToolCall', server: 'unknown', status: 'completed' })
+  peer.complete()
+  await new Promise(resolve => setImmediate(resolve))
+  const state = await jobs.wait({ task_id: task.id })
+  assert.equal(state.status, 'failed')
+  assert.equal(state.artifactStatus, 'missing')
+  assert.equal((await jobs.delete({ task_id: task.id })).deleted, true)
+})
 
 async function running(jobs, persist = true) {
   const started = jobs.start({ task: 'Add the requested text.', persist })

@@ -2,6 +2,6 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "codex-subagent",
   "displayName": "Codex Subagent",
-  "description": "Gemini leads design and acceptance. Delegate routine coding to Sol and hard systems, math and algorithms to Astra. Default to in-memory chats and delete finished tasks after final acceptance.",
-  "version": "0.3.0"
+  "description": "Gemini leads design and acceptance. Delegate routine coding to Sol and hard systems, math and algorithms to Astra. Use artifact_dir for requested Sound files. Default to in-memory chats and delete finished tasks after final acceptance.",
+  "version": "0.4.0"
 }

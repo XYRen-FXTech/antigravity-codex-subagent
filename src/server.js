@@ -8,7 +8,7 @@ import { takeWorkspaceContext } from './workspace-context.js'
 
 const config = settings()
 const jobs = new Jobs(config)
-const server = new McpServer({ name: 'antigravity-codex-subagent', version: '0.3.0' })
+const server = new McpServer({ name: 'antigravity-codex-subagent', version: '0.4.0' })
 const taskId = z.string().uuid().describe('Task ID returned by codex_start.')
 const images = z.array(z.string().min(1).max(320)).max(4).optional()
   .describe('Optional workspace-relative image paths for this instruction.')
@@ -19,6 +19,8 @@ const model = z.string().trim().regex(/^[a-z0-9][a-z0-9._-]{0,119}$/i).optional(
 const reasoning_effort = z.string().trim().regex(/^[a-z][a-z0-9_-]{0,31}$/).optional()
   .describe('Reasoning effort supported by the selected model. See codex_list_models.')
 const workspace_context = z.string().uuid().optional().describe('Internal Antigravity hook data. Leave unset.')
+const artifact_dir = z.string().trim().min(1).max(768).optional()
+  .describe('For user-requested Sound files, save this turn’s generated results in a relative directory in the primary workspace. Check codex_wait.artifacts. Omit for ordinary tasks.')
 
 function currentProject(name, args, extra) {
   const roots = takeWorkspaceContext(name, args.workspace_context)
@@ -48,14 +50,14 @@ tool('codex_start', 'Start a Codex task in the active project or a temporary dir
   { workspace: z.string().min(1).max(768).optional().describe('Primary absolute directory. Omit to use the active project or start without a project.'),
     additional_workspaces: directories.optional().describe('Additional absolute directories. Defaults to the other active project roots. Pass [] for only the primary root.'),
     persist: z.boolean().optional().describe('Choose true only when the chat must survive an MCP restart or be archived. A saved chat may appear in Codex.'),
-    task: prompt.describe('Goal, relevant context, scope, and acceptance criteria.'), images, model, reasoning_effort, workspace_context },
+    task: prompt.describe('Goal, relevant context, scope, and acceptance criteria.'), images, model, reasoning_effort, workspace_context, artifact_dir },
   async (args, extra) => {
     const project = await currentProject('codex_start', args, extra)
     const { scope, ...selection } = await startScope(server.server, extra, config, project, args)
     return jobs.start({ ...args, ...selection }, scope)
   })
 tool('codex_send', 'Send an instruction to an existing task. Steers an active turn or starts another turn on its same Codex thread. Change the model or reasoning level between turns.',
-  { task_id: taskId, message: prompt, images, model, reasoning_effort, workspace_context },
+  { task_id: taskId, message: prompt, images, model, reasoning_effort, workspace_context, artifact_dir },
   async (args, extra) => {
     const { workspaces, approved } = jobs.workspacePlan(args.task_id)
     const project = await currentProject('codex_send', args, extra)
@@ -69,7 +71,7 @@ tool('codex_expand_workspace', 'Add directories to an existing task for its next
     const scope = await approve(extra, project, [...workspaces, ...args.directories], approved)
     return jobs.expand(args, scope)
   })
-tool('codex_wait', 'Get task status or briefly wait for an update. Use the returned cursor as after to wait for a newer update.',
+tool('codex_wait', 'Get task status, including verified artifacts and artifactStatus for file delivery. Use the returned cursor as after to wait for a newer update.',
   { task_id: taskId, after: z.number().int().nonnegative().optional(),
     wait_ms: z.number().int().min(0).max(20000).optional().describe('0 polls immediately; up to 20000 waits for progress.') },
   (args, extra) => jobs.wait(args, extra.signal), true)

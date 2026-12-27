@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import lockfile from 'proper-lockfile'
 import { AppServer, originator } from './app-server.js'
+import { ArtifactDelivery, artifactDirectory } from './artifacts.js'
 import { inside, taskInput, workspaceFor, workspaceList } from './config.js'
 import { changesBetween, gitState } from './git-state.js'
 import { WorkspaceLeases } from './leases.js'
@@ -12,7 +13,9 @@ const active = new Set(['starting', 'running'])
 const checkCommand = /\b(?:npm (?:run )?(?:test|lint|build)|node --test|pnpm (?:run )?(?:test|lint|build)|pytest|cargo test|go test|dotnet test|vitest|jest|tsc|ruff check)\b/i
 
 function text(value, limit) {
-  return typeof value === 'string' ? value.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '').slice(0, limit) : ''
+  if (typeof value !== 'string') return ''
+  return value.replace(/(?:sediment:\/\/|https:\/\/[^/\s]+\.oaiusercontent\.com\/)[^\s]+/gi, '[private resource]')
+    .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '').slice(0, limit)
 }
 
 async function modelCatalog(peer) {
@@ -45,9 +48,10 @@ export class Jobs {
   #peer
   #ready
 
-  constructor(config, connect = executable => new AppServer(executable)) {
+  constructor(config, connect = executable => new AppServer(executable), resources) {
     this.config = config
     this.connect = connect
+    this.resources = resources
     mkdirSync(config.dataDir, { recursive: true, mode: 0o700 })
     this.leases = new WorkspaceLeases(config.dataDir)
   }
@@ -60,10 +64,12 @@ export class Jobs {
     })) }
   }
 
-  start({ workspace, task, images, model, reasoning_effort: effort, additional_workspaces = [], temporary = false, persist = false }, scope = { roots: this.config.roots }) {
+  start({ workspace, task, images, model, reasoning_effort: effort, additional_workspaces = [], temporary = false,
+    persist = false, artifact_dir }, scope = { roots: this.config.roots }) {
     const root = workspaceFor(scope.roots, workspace)
     const workspaces = this.#validatePlan([root, ...additional_workspaces], scope)
     const input = taskInput(root, task, images)
+    if (artifact_dir) artifactDirectory(root, artifact_dir)
     const job = {
       state: {
         id: randomUUID(), workspace: root, status: 'starting', cursor: 0,
@@ -75,7 +81,7 @@ export class Jobs {
     this.#acquire(job)
     this.#local.set(job.state.id, job)
     this.#update(job)
-    void this.#open(job, input, false, { model, effort })
+    void this.#open(job, input, false, { model, effort, artifact_dir })
     return { ...job.state }
   }
 
@@ -96,8 +102,8 @@ export class Jobs {
     })
   }
 
-  async send({ task_id, message, images, model, reasoning_effort: effort }, scope = { roots: this.config.roots }) {
-    const result = this.#changeTask(task_id, () => this.#prepareSend(task_id, message, images, scope, { model, effort }))
+  async send({ task_id, message, images, model, reasoning_effort: effort, artifact_dir }, scope = { roots: this.config.roots }) {
+    const result = this.#changeTask(task_id, () => this.#prepareSend(task_id, message, images, scope, { model, effort, artifact_dir }))
     if (result.steer) {
       const { job, input } = result
       try {
@@ -112,23 +118,25 @@ export class Jobs {
     const { job, input } = result
     const changedModel = model && model !== (job.state.requestedModel ?? job.state.model)
     void this.#open(job, input, true, {
+      artifact_dir,
       model: model ?? job.state.requestedModel,
       effort: effort ?? (changedModel ? undefined : job.state.requestedReasoningEffort),
     })
     return { ...result.job.state }
   }
 
-  #prepareSend(task_id, message, images, scope, { model, effort }) {
+  #prepareSend(task_id, message, images, scope, { model, effort, artifact_dir }) {
     const job = this.#unarchivedTask(task_id)
     const workspaces = this.#validatePlan(job.state.workspaces, scope)
     const input = taskInput(job.state.workspace, message, images)
     if (job.release && job.state.status === 'approval_required') {
       throw new Error('The previous turn still needs to stop. Cancel it or wait before sending a new instruction.')
     }
-    if (job.state.status === 'starting' || job.cancelRequested) {
+    if (job.state.status === 'starting' || job.cancelRequested || job.finalizing) {
       throw new Error('A turn is starting or stopping. Check codex_wait before sending more input.')
     }
     if (job.state.status === 'running') {
+      if (artifact_dir) throw new Error('Set artifact_dir only at the start of a new turn.')
       if (model && job.state.model !== model || effort && job.state.reasoningEffort !== effort) {
         throw new Error('Wait for the current turn to end before changing its model or reasoning level.')
       }
@@ -139,6 +147,11 @@ export class Jobs {
       return { steer: true, job, input }
     }
     if (!job.state.threadId) throw new Error('No Codex conversation was created. Start a new task.')
+    if (artifact_dir) artifactDirectory(job.state.workspace, artifact_dir)
+    if (job.state.artifacts?.length) {
+      const paths = job.state.artifacts.map(file => file.path)
+      input.push({ type: 'text', text: 'Verified outputs from the previous turn (workspace-relative paths): ' + JSON.stringify(paths) })
+    }
     if (this.leases.active(job.state.leaseId)) throw new Error('This task is active on another MCP connection.')
     job.state.workspaces = workspaces
     job.state.approvedWorkspaces = scope.approved ?? job.state.approvedWorkspaces
@@ -148,6 +161,7 @@ export class Jobs {
     this.#update(job, {
       status: 'starting', turnId: undefined, message: undefined, reason: undefined,
       summary: undefined, changedFiles: [], checks: [],
+      artifacts: undefined, artifactStatus: undefined,
     })
     return { job, input }
   }
@@ -176,7 +190,8 @@ export class Jobs {
     if (job.cancelRequested) return { ...job.state }
     job.cancelRequested = true
     this.#update(job, { message: 'Cancellation requested.' })
-    if (job.peer && job.state.turnId) await this.#interrupt(job)
+    job.delivery?.cancel()
+    if (!job.finalizing && job.peer && job.state.turnId) await this.#interrupt(job)
     return { ...job.state }
   }
 
@@ -361,6 +376,12 @@ export class Jobs {
 
   #finish(job, status, reason) {
     if (!job.release) return
+    if (job.delivery) {
+      job.delivery.cancel()
+      job.delivery = undefined
+      job.state.artifactStatus = 'cancelled'
+    }
+    job.finalizing = false
     if (job.state.threadId) this.#threads.delete(job.state.threadId)
     const release = job.release
     job.release = undefined
@@ -394,7 +415,7 @@ export class Jobs {
     return this.#ready
   }
 
-  async #open(job, input, resume, { model, effort }) {
+  async #open(job, input, resume, { model, effort, artifact_dir }) {
     try {
       const inMemoryTurn = resume && job.state.ephemeral
       const peer = inMemoryTurn ? job.peer : await this.#connection()
@@ -447,6 +468,16 @@ export class Jobs {
       this.#threads.set(threadId, job)
       this.#update(job, { threadId, requestedModel: model, requestedReasoningEffort: effort, ...settings })
       if (job.cancelRequested) return this.#finish(job, 'cancelled')
+      if (artifact_dir) {
+        job.delivery = new ArtifactDelivery(cwd, artifact_dir, artifacts => this.#update(job, { artifacts }), this.resources)
+        this.#update(job, { artifactStatus: 'waiting', artifacts: [] })
+        input.push({ type: 'text', text: [
+          'This turn has host-managed Sound delivery enabled. Use the native Sound tools for the requested clips.',
+          'The host saves completed Sound resources, including private continuation files, and reports verified paths to the caller.',
+          'Leave downloads to the host. Keep signed links, private IDs and continuation data out of your replies.',
+          'Finish this turn after generation or retrieval. The caller can request processing in a follow-up turn.',
+        ].join(' ') })
+      }
       const turnWorkspaces = job.state.turnWorkspaces
       job.gitBefore = new Map(turnWorkspaces.map(path => [path, gitState(path)]))
       const sandboxPolicy = turnWorkspaces.length > 1
@@ -476,7 +507,7 @@ export class Jobs {
 
   #event({ method, params }) {
     const job = this.#threads.get(params?.threadId)
-    if (!job?.release) return
+    if (!job?.release || job.finalizing) return
     if (method === 'model/rerouted' && typeof params.toModel === 'string') {
       this.#update(job, { model: params.toModel })
       return
@@ -487,22 +518,30 @@ export class Jobs {
       return
     }
     if (method === 'turn/completed' && params.turn.id === job.state.turnId) {
-      const files = new Set(job.state.changedFiles)
-      for (const [root, before] of job.gitBefore ?? []) {
-        for (const file of changesBetween(before, gitState(root))) {
-          const displayed = this.#displayPath(job, resolve(root, file))
-          if (displayed) files.add(displayed)
-        }
+      if (job.delivery && params.turn.status === 'completed' && !job.cancelRequested && job.state.status !== 'approval_required') {
+        job.finalizing = true
+        this.#update(job, { artifactStatus: 'saving' })
+        const delivery = job.delivery
+        void delivery.finish().then(result => {
+          if (!job.release || job.delivery !== delivery) return
+          job.delivery = undefined
+          job.state.artifactStatus = job.cancelRequested ? 'cancelled' : result
+          const saved = job.state.artifactStatus === 'saved'
+          const status = job.cancelRequested ? 'cancelled' : saved ? 'completed' : 'failed'
+          const reason = saved || job.cancelRequested ? undefined
+            : 'Delivery incomplete. Check artifacts and Sound history. Do not regenerate or retry the transfer automatically.'
+          this.#completeTurn(job, status, reason)
+        })
+        return
       }
-      job.state.changedFiles = [...files].slice(0, 80)
-      job.gitBefore = undefined
       const status = job.state.status === 'approval_required' ? 'approval_required'
         : ({ completed: 'completed', interrupted: 'cancelled', failed: 'failed' })[params.turn.status] ?? 'failed'
-      this.#finish(job, status, job.state.reason || text(params.turn.error?.message, 400))
+      this.#completeTurn(job, status, job.state.reason || text(params.turn.error?.message, 400))
       return
     }
     if (method !== 'item/completed' || params.turnId !== job.state.turnId) return
     const item = params.item
+    if (item.type === 'mcpToolCall' && !job.cancelRequested && job.state.status === 'running') job.delivery?.capture(item)
     if (item.type === 'agentMessage') this.#update(job, { summary: text(item.text, 3500) })
     if (item.type === 'fileChange' && item.status === 'completed') {
       const files = new Set(job.state.changedFiles)
@@ -519,6 +558,19 @@ export class Jobs {
         checks: [...job.state.checks, { command, status: item.status, exitCode: item.exitCode }].slice(-8),
       })
     }
+  }
+
+  #completeTurn(job, status, reason) {
+    const files = new Set(job.state.changedFiles)
+    for (const [root, before] of job.gitBefore ?? []) {
+      for (const file of changesBetween(before, gitState(root))) {
+        const displayed = this.#displayPath(job, resolve(root, file))
+        if (displayed && !(job.state.artifactStatus && displayed.endsWith('/original.dat'))) files.add(displayed)
+      }
+    }
+    job.state.changedFiles = [...files].slice(0, 80)
+    job.gitBefore = undefined
+    this.#finish(job, status, reason)
   }
 
   #displayPath(job, path) {

@@ -1,6 +1,6 @@
 ---
 name: codex-worker
-description: Delegate backend implementation, testing, and hard systems, math or algorithm work to local Codex. Gemini leads the conversation, visual design, research and acceptance.
+description: Delegate implementation, testing, hard systems, math, algorithms and requested Sound output to local Codex. Use artifact_dir to save generated audio. Gemini leads the conversation, design, research and acceptance.
 ---
 
 Lead requirements, art direction, visual design, general-knowledge research,
@@ -20,6 +20,19 @@ conversation. If `temporaryWorkspace` is true, use the returned directory for
 scratch work and do not assume project write access. Specify `workspace` when
 the task needs a particular project root and `additional_workspaces: []` when
 the task only needs that directory. Leave `workspace_context` unset.
+
+When the user wants Sound files saved, set `artifact_dir` on `codex_start` or
+an idle `codex_send` for that turn, e.g. `.cache/sound` under the primary
+workspace. Request the original Sound tool results. The host saves them while
+the command sandbox stays restricted. Keep credentials, signed links and private
+continuation data out of messages. For distinct named takes, request them in
+order and check that the returned count matches the brief.
+
+Wait for `artifactStatus: saved` and verify the paths in `artifacts` before
+requesting processing or integration with `codex_send`. That follow-up receives
+the saved paths automatically. Omit `artifact_dir` during processing. If delivery
+fails or is partial, preserve completed files, report the gap and check the
+original Sound history. Never regenerate to resolve a transfer failure.
 
 Honor the user's model and reasoning-level choices. Otherwise, prefer Sol for
 routine backend implementation and tests, and Astra for difficult system design,

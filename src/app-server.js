@@ -30,7 +30,7 @@ export class AppServer extends EventEmitter {
 
   async initialize() {
     await this.request('initialize', {
-      clientInfo: { name: originator, title: 'Antigravity Codex Subagent', version: '0.3.0' },
+      clientInfo: { name: originator, title: 'Antigravity Codex Subagent', version: '0.4.0' },
     })
     this.#write({ method: 'initialized' })
     const result = await this.request('account/read', { refreshToken: false })
