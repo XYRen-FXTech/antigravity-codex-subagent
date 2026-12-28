@@ -3,13 +3,15 @@
     "worker": {
       "command": "node",
       "args": ["${PLUGIN_ROOT}/src/server.js"],
-      "timeoutSeconds": 120,
+      "timeoutSeconds": 21600,
       "tools": {
         "codex_list_models": { "eager": true },
         "codex_start": { "eager": true },
         "codex_send": { "eager": true },
         "codex_expand_workspace": { "eager": true },
         "codex_wait": { "eager": true },
+        "codex_watch": { "eager": true, "background": "always" },
+        "codex_usage": { "eager": true },
         "codex_cancel": { "eager": true },
         "codex_delete": { "eager": true },
         "codex_close": { "eager": true }

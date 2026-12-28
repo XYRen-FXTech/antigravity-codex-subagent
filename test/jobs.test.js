@@ -90,6 +90,7 @@ test('delivery is opt-in, holds cleanup until verification and passes saved path
   peer.item({ type: 'agentMessage', text: 'https://sdmnttest.oaiusercontent.com/secret-link sediment://private-file' })
   peer.complete()
   const waiting = await jobs.wait(params)
+  const watching = jobs.watch(params)
   assert.equal(waiting.artifactStatus, 'saving')
   assert.equal(waiting.status, 'running')
   await assert.rejects(jobs.delete(params), /still active/)
@@ -97,6 +98,7 @@ test('delivery is opt-in, holds cleanup until verification and passes saved path
   releaseTransfer()
   await new Promise(resolve => setImmediate(resolve))
   const saved = await jobs.wait(params)
+  assert.equal(JSON.stringify(await watching), JSON.stringify(saved))
   assert.equal(saved.artifactStatus, 'saved')
   assert.equal(saved.status, 'completed')
   assert.equal(calls, 1)
@@ -135,6 +137,99 @@ async function running(jobs, persist = true) {
   assert.equal(update.status, 'running')
   return update
 }
+
+test('watch delivers the full natural reply once per turn, including a persisted Unicode tail', async t => {
+  const { jobs, config, peer } = fixture(t)
+  const params = { task_id: jobs.start({ task: 'Test' }).id }
+  const watch = jobs.watch(params)
+  await new Promise(resolve => setImmediate(resolve))
+  peer.item({ type: 'agentMessage', text: 'Progress.' })
+  await jobs.send({ ...params, message: 'One more detail' })
+  await assert.rejects(jobs.watch(params), /already/)
+  const summary = '中文🪐\n'.repeat(17000) + '最后一段。'
+  peer.item({ type: 'agentMessage', text: summary })
+  peer.complete()
+  const result = await watch
+  assert.equal(result.summary, summary)
+  assert.equal(result.status, 'completed')
+  assert.equal((await jobs.watch(params)).summary === summary, true)
+  const reader = new Jobs(config)
+  assert.equal((await reader.wait(params)).summary, summary)
+  let nextOffset = 0
+  let recovered = ''
+  while (nextOffset !== null) {
+    const page = await reader.wait({ ...params, summary_offset: nextOffset, summary_length: 6003 })
+    assert.equal(page.summary.isWellFormed(), true)
+    recovered += page.summary
+    nextOffset = page.nextOffset
+  }
+  assert.equal(recovered, summary)
+  await jobs.send({ ...params, message: 'Again' })
+  const next = jobs.watch(params)
+  await new Promise(resolve => setImmediate(resolve))
+  peer.item({ type: 'agentMessage', text: 'Second turn' })
+  peer.complete()
+  assert.equal((await next).summary, 'Second turn')
+})
+
+test('a cancelled watch is renewable and never interrupts execution', async t => {
+  const { jobs, peer } = fixture(t)
+  const params = { task_id: (await running(jobs, false)).id }
+  const controller = new AbortController()
+  const pending = jobs.watch(params, controller.signal)
+  controller.abort()
+  await assert.rejects(pending, { name: 'AbortError' })
+  assert.equal((await jobs.wait(params)).status, 'running')
+  const disconnected = jobs.watch(params)
+  peer.close()
+  assert.equal((await disconnected).status, 'interrupted')
+})
+
+test('a watch reports approval, cancellation and startup failure without waiting for more messages', async t => {
+  const { jobs, peer } = fixture(t)
+  const fail = jobs.start({ task: 'Test', model: 'invalid-model' })
+  assert.equal((await jobs.watch({ task_id: fail.id })).status, 'failed')
+  const task = await running(jobs, false)
+  const blocked = jobs.watch({ task_id: task.id })
+  peer.emit('request', { id: 9, method: 'item/fileChange/requestApproval',
+    params: { threadId: task.threadId, turnId: task.turnId, reason: 'Confirm edit' } })
+  assert.equal((await blocked).reason, 'Confirm edit')
+  peer.complete('interrupted')
+  const params = { task_id: (await running(jobs, false)).id }
+  const suspended = jobs.watch(params)
+  await jobs.cancel(params)
+  assert.equal((await suspended).status, 'cancelled')
+})
+
+test('context is per turn and account windows expose only usage data', async t => {
+  const { jobs, peer } = fixture(t)
+  const task = await running(jobs, false)
+  const params = { task_id: task.id }
+  const usage = { last: { totalTokens: 333 }, modelContextWindow: 1000, total: { totalTokens: 4100 } }
+  function notify(turnId) {
+    peer.emit('event', { method: 'thread/tokenUsage/updated',
+      params: { threadId: task.threadId, turnId, tokenUsage: usage } })
+  }
+  notify('wrong')
+  assert.equal((await jobs.wait(params)).usage, undefined)
+  notify(task.turnId)
+  peer.complete()
+  assert.deepEqual((await jobs.watch(params)).usage, { lastTokens: 333, contextWindow: 1000, totalTokens: 4100 })
+  await jobs.send({ ...params, message: 'Next turn.' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal((await jobs.wait(params)).usage, undefined)
+  const quota = { primary: { usedPercent: 12, resetsAt: 42, windowDurationMins: 300 }, credits: 'private' }
+  peer.request = async () => ({ accountId: 'private', rateLimits: quota, ordinaryUsageAllowed: false,
+    rateLimitsByLimitId: { codex: quota, extra: { secondary: { usedPercent: 100 } } } })
+  const report = await jobs.usage()
+  assert.equal(report.limits.length, 2)
+  assert.equal(report.limits[0].primary.remainingPercent, 88)
+  assert.equal(report.limits[1].secondary.remainingPercent, 0)
+  assert.equal(report.ordinaryUsageAllowed, false)
+  assert.doesNotMatch(JSON.stringify(report), /private/)
+  peer.request = async () => ({ rateLimits: quota })
+  assert.equal((await jobs.usage()).limits[0].primary.resetsAt, 42)
+})
 
 test('return immediately, steer the active turn, and continue the same thread', async t => {
   const { jobs, peer } = fixture(t)

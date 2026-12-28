@@ -30,18 +30,23 @@ export class AppServer extends EventEmitter {
 
   async initialize() {
     await this.request('initialize', {
-      clientInfo: { name: originator, title: 'Antigravity Codex Subagent', version: '0.4.0' },
+      clientInfo: { name: originator, title: 'Antigravity Codex Subagent', version: '0.5.0' },
     })
     this.#write({ method: 'initialized' })
     const result = await this.request('account/read', { refreshToken: false })
     if (result?.account?.type !== 'chatgpt') throw new Error('Codex must be signed in with ChatGPT. Run codex login in your terminal.')
   }
 
-  request(method, params) {
+  request(method, params, { optional = false } = {}) {
     if (this.#closed) return Promise.reject(new Error('Codex App Server is disconnected.'))
     const id = ++this.#sequence
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => this.close('Codex App Server request timed out.'), 30_000)
+      const timer = setTimeout(() => {
+        // A slow read-only quota check must not interrupt running turns.
+        if (!optional) return this.close('Codex App Server request timed out.')
+        this.#pending.delete(id)
+        reject(new Error('Codex usage is temporarily unavailable.'))
+      }, 30_000)
       this.#pending.set(id, { resolve, reject, timer })
       this.#write({ id, method, params })
     })

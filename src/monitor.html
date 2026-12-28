@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Codex · 任务进度</title>
+<style>
+:root{color-scheme:light dark;--accent:light-dark(#006856,#72d9be);--edge:color-mix(in srgb,currentColor 13%,transparent);--soft:color-mix(in srgb,currentColor 5%,transparent);--muted:color-mix(in srgb,currentColor 70%,transparent)}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:640px;padding:18px;font:14px/1.65 system-ui,sans-serif;color:var(--color-text-primary,CanvasText);background:var(--color-background-primary,Canvas);overflow-wrap:anywhere}
+header,form,.row{display:flex;gap:10px;align-items:center;justify-content:space-between}
+h1{font:650 21px/1.3 system-ui;margin:0;letter-spacing:-.6px}
+h1 span{color:var(--accent);font:600 16px monospace}
+h2{font-size:13px;margin:19px 0 6px}
+form{margin:18px 0}
+button,input{color:inherit;font:inherit;background:transparent;border:1px solid var(--edge);border-radius:8px;padding:6px 10px}
+input{width:100%;min-width:0;font:12px/2 monospace}
+button{cursor:pointer;white-space:nowrap}
+button:hover{background:var(--soft)}
+button:disabled{opacity:.55}
+form button{background:var(--accent);color:light-dark(white,#092721);border-color:transparent}
+form button:hover{background:var(--accent);filter:brightness(.9)}
+small,#hint,#model,#limits{font-size:12px;color:var(--muted)}
+#status{font-weight:600;color:var(--accent)}
+#card{background:var(--soft);border-radius:12px;padding:14px}
+#context{margin-top:12px}
+progress{display:block;width:100%;height:7px;margin:6px 0;accent-color:var(--accent)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font:inherit}
+#files,#checks{font:12px/1.65 ui-monospace,monospace}
+details{border-top:1px solid var(--edge);margin-top:16px;padding-top:12px}
+summary{cursor:pointer;font-size:13px}
+</style>
+<header><h1><span>›_</span> Codex</h1><button id="quota">查看额度</button></header>
+<div id="limits" role="status"></div>
+<form><input id="id" aria-label="任务 ID" placeholder="输入任务 ID" autocomplete="off" required><button>查看</button></form>
+<p id="hint" role="status">从对话打开任务，或粘贴任务 ID。</p>
+<main hidden>
+  <div id="card">
+    <div class="row"><b id="status"></b><small id="updated"></small></div>
+    <div id="model"></div>
+    <div id="context" hidden><small id="tokens"></small><progress aria-label="上下文估算"></progress></div>
+  </div>
+  <h2>最新消息</h2><pre id="message"></pre>
+  <details open><summary>验证记录</summary><pre id="checks"></pre></details>
+  <details><summary id="count">文件</summary><pre id="files"></pre></details>
+</main>
+<script>
+const $ = selector => document.querySelector(selector)
+const pending = new Map()
+let serial = 0, generation = 0, timer
+function send(method, params, id) {
+  parent.postMessage({ jsonrpc: '2.0', method, params, id }, '*')
+}
+function request(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = ++serial
+    const timeout = setTimeout(() => {
+      pending.delete(id)
+      reject(new Error('宿主没有响应，请重新打开面板。'))
+    }, 40000)
+    pending.set(id, msg => {
+      clearTimeout(timeout)
+      if (msg.error) reject(new Error(msg.error.message))
+      else resolve(msg.result)
+    })
+    send(method, params, id)
+  })
+}
+function payload(result) {
+  const text = result?.content?.[0]?.text
+  if (result?.isError) throw new Error(text)
+  return result?.structuredContent ?? JSON.parse(text || '{}')
+}
+async function call(name, args = {}) {
+  return payload(await request('tools/call', { name, arguments: args }))
+}
+const labels = { starting:'启动中', running:'执行中', completed:'已完成', cancelled:'已取消',
+  interrupted:'连接中断', failed:'执行失败', approval_required:'需要确认', deleted:'已删除' }
+function render(s) {
+  $('main').hidden = false
+  $('#hint').hidden = true
+  $('#status').textContent = labels[s.status] || s.status
+  $('#updated').textContent = new Date().toLocaleTimeString()
+  $('#model').textContent = [s.model, s.reasoningEffort, s.artifactStatus].filter(Boolean).join(' · ')
+  const { lastTokens, contextWindow } = s.usage || {}
+  $('#context').hidden = !(contextWindow > 0)
+  if (contextWindow > 0) {
+    $('#tokens').textContent = '上下文估算  ' + lastTokens.toLocaleString() + ' / ' + contextWindow.toLocaleString()
+    $('progress').value = Math.min(1, lastTokens / contextWindow)
+  }
+  $('#message').textContent = [s.reason, s.message, s.summary].filter(Boolean).join('\n\n') || '暂无消息'
+  $('#checks').textContent = (s.checks || []).map(x => x.command + ' · ' + x.status + (x.exitCode == null ? '' : ' (' + x.exitCode + ')')).join('\n') || '暂无验证记录'
+  const files = [...new Set([...(s.changedFiles || []), ...(s.artifacts || []).map(x => x.path)])]
+  $('#count').textContent = '文件 · ' + files.length
+  $('#files').textContent = files.join('\n') || '暂无记录'
+}
+function select(id) {
+  if (!id) return
+  const version = ++generation
+  clearTimeout(timer)
+  $('#id').value = id
+  $('main').hidden = true
+  $('#hint').hidden = false
+  $('#hint').textContent = '正在读取任务…'
+  async function update() {
+    try {
+      const state = await call('codex_wait', { task_id: id })
+      if (version !== generation) return
+      render(state)
+      if (['starting','running'].includes(state.status)) timer = setTimeout(update, 4000)
+    } catch (error) {
+      if (version !== generation) return
+      $('#hint').hidden = false
+      $('#hint').textContent = error.message
+    }
+  }
+  update()
+}
+$('form').onsubmit = e => { e.preventDefault(); select($('#id').value.trim()) }
+$('#quota').onclick = async () => {
+  $('#quota').disabled = true
+  $('#limits').textContent = '正在读取额度…'
+  try {
+    const usage = await call('codex_usage')
+    const rows = []
+    if (usage.ordinaryUsageAllowed === false) rows.push('账户当前不可使用常规额度')
+    for (const group of usage.limits) {
+      for (const w of [group.primary, group.secondary].filter(Boolean)) {
+        const m = w.windowDurationMins
+        const span = !m ? '' : m % 1440 === 0 ? m / 1440 + ' 天' : m % 60 === 0 ? m / 60 + ' 小时' : m + ' 分钟'
+        const reset = w.resetsAt ? ' · ' + new Date(w.resetsAt * 1000).toLocaleString() + ' 重置' : ''
+        rows.push((group.name || group.id) + ' ' + span + ' 剩余 ' + w.remainingPercent + '%' + reset)
+      }
+    }
+    $('#limits').style.whiteSpace = 'pre-line'
+    $('#limits').textContent = rows.join('\n') || '未提供额度窗口'
+  } catch (error) { $('#limits').textContent = error.message }
+  finally { $('#quota').disabled = false }
+}
+addEventListener('message', ({ source, data }) => {
+  if (source !== parent || data?.jsonrpc !== '2.0') return
+  if (data.method === 'ui/notifications/tool-result') {
+    try { select(payload(data.params).task_id) } catch (error) { $('#hint').textContent = error.message }
+  } else if (data.method === 'ui/resource-teardown') {
+    generation++
+    clearTimeout(timer)
+    parent.postMessage({ jsonrpc: '2.0', id: data.id, result: {} }, '*')
+  } else if (!data.method && pending.has(data.id)) {
+    pending.get(data.id)(data)
+    pending.delete(data.id)
+  }
+})
+request('ui/initialize', { appInfo: { name: 'Codex Monitor', version: '0.5.0' }, appCapabilities: {}, protocolVersion: '2026-01-26' })
+  .then(() => send('ui/notifications/initialized', {}))
+  .catch(error => { $('#hint').textContent = error.message })
+</script>
+</html>

@@ -1,5 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
+import { readFileSync } from 'node:fs'
 import { z } from 'zod'
 import { settings } from './config.js'
 import { Jobs } from './jobs.js'
@@ -8,7 +9,7 @@ import { takeWorkspaceContext } from './workspace-context.js'
 
 const config = settings()
 const jobs = new Jobs(config)
-const server = new McpServer({ name: 'antigravity-codex-subagent', version: '0.4.0' })
+const server = new McpServer({ name: 'antigravity-codex-subagent', version: '0.5.0' })
 const taskId = z.string().uuid().describe('Task ID returned by codex_start.')
 const images = z.array(z.string().min(1).max(320)).max(4).optional()
   .describe('Optional workspace-relative image paths for this instruction.')
@@ -31,13 +32,16 @@ function approve(extra, project, requested, previouslyApproved) {
   return authorizeScope(server.server, extra, { fixed: config.roots, project, requested, previouslyApproved })
 }
 
-function tool(name, description, inputSchema, handler, readOnly = false) {
+function tool(name, description, inputSchema, handler, readOnly = false, _meta) {
   const annotations = { readOnlyHint: readOnly }
   if (name === 'codex_delete') annotations.destructiveHint = true
-  server.registerTool(name, { description, inputSchema, annotations },
+  server.registerTool(name, { description, inputSchema, annotations, _meta },
     async (args, extra) => {
       try {
         const result = await handler(args, extra)
+        if (result.status === 'starting' && (name === 'codex_start' || name === 'codex_send')) {
+          result.next = 'Call codex_watch once with this id as task_id for background completion.'
+        }
         return { content: [{ type: 'text', text: JSON.stringify(result) }] }
       } catch (error) {
         return { isError: true, content: [{ type: 'text', text: error?.message ?? 'Codex task failed.' }] }
@@ -46,7 +50,8 @@ function tool(name, description, inputSchema, handler, readOnly = false) {
 }
 
 tool('codex_list_models', 'List models and supported reasoning levels currently available to the signed-in Codex account.', {}, () => jobs.listModels(), true)
-tool('codex_start', 'Start a Codex task in the active project or a temporary directory. Defaults to an in-memory chat. Keep the task ID and call codex_delete after final acceptance.',
+tool('codex_usage', 'Check remaining Codex account quota by window on request. Context usage is included in codex_wait and codex_watch.', {}, () => jobs.usage(), true)
+tool('codex_start', 'Start an in-memory Codex task in the active project or a temporary directory. Call codex_watch once with the task ID. Use codex_delete after final acceptance.',
   { workspace: z.string().min(1).max(768).optional().describe('Primary absolute directory. Omit to use the active project or start without a project.'),
     additional_workspaces: directories.optional().describe('Additional absolute directories. Defaults to the other active project roots. Pass [] for only the primary root.'),
     persist: z.boolean().optional().describe('Choose true only when the chat must survive an MCP restart or be archived. A saved chat may appear in Codex.'),
@@ -56,7 +61,7 @@ tool('codex_start', 'Start a Codex task in the active project or a temporary dir
     const { scope, ...selection } = await startScope(server.server, extra, config, project, args)
     return jobs.start({ ...args, ...selection }, scope)
   })
-tool('codex_send', 'Send an instruction to an existing task. Steers an active turn or starts another turn on its same Codex thread. Change the model or reasoning level between turns.',
+tool('codex_send', 'Steer an active turn or start a new turn on this thread. Call codex_watch once for a new turn only. Change model or effort between turns.',
   { task_id: taskId, message: prompt, images, model, reasoning_effort, workspace_context, artifact_dir },
   async (args, extra) => {
     const { workspaces, approved } = jobs.workspacePlan(args.task_id)
@@ -71,8 +76,12 @@ tool('codex_expand_workspace', 'Add directories to an existing task for its next
     const scope = await approve(extra, project, [...workspaces, ...args.directories], approved)
     return jobs.expand(args, scope)
   })
-tool('codex_wait', 'Get task status, including verified artifacts and artifactStatus for file delivery. Use the returned cursor as after to wait for a newer update.',
+tool('codex_watch', 'Wait in the background for completion, an error or required approval. Call once after starting a turn, then yield or do independent work. No polling needed.',
+  { task_id: taskId }, (args, extra) => jobs.watch(args, extra.signal), true)
+tool('codex_wait', 'Inspect progress, usage and artifacts on demand. Returns the full latest message by default. Use summary_offset only if the host clipped the reply.',
   { task_id: taskId, after: z.number().int().nonnegative().optional(),
+    summary_offset: z.number().int().nonnegative().optional().describe('Start at this Unicode character. Follow nextOffset until null.'),
+    summary_length: z.number().int().positive().optional().describe('Optional page size in Unicode characters. Defaults to 4000 when paging.'),
     wait_ms: z.number().int().min(0).max(20000).optional().describe('0 polls immediately; up to 20000 waits for progress.') },
   (args, extra) => jobs.wait(args, extra.signal), true)
 tool('codex_cancel', 'Interrupt the current Codex turn while keeping its thread and edits for inspection.',
@@ -81,6 +90,17 @@ tool('codex_delete', 'After final acceptance, permanently delete this idle taskâ
   { task_id: taskId }, args => jobs.delete(args))
 tool('codex_close', 'Keep an idle taskâ€™s result. Archives a persisted chat or releases an in-memory chat. Prefer codex_delete for finished tasks that need no retention.',
   { task_id: taskId }, args => jobs.archive(args))
+
+const resourceUri = 'ui://codex-subagent/monitor.html'
+const mimeType = 'text/html;profile=mcp-app'
+server.registerResource('Codex Monitor', resourceUri, { mimeType }, async () => ({
+  contents: [{ uri: resourceUri, mimeType, text: readFileSync(new URL('./monitor.html', import.meta.url), 'utf8') }],
+}))
+tool('codex_monitor', 'Open the read-only task panel only when the user requests it. Use codex_watch for automatic completion.',
+  { task_id: taskId.optional() }, async ({ task_id }) => ({ task_id }), true, {
+    ui: { resourceUri },
+    'com.google.antigravity/ui': { entrypoints: [{ type: 'aux_pane', title: 'Codex', tabKey: 'resourceUri' }] },
+  })
 
 const transport = new StdioServerTransport()
 server.server.onclose = () => jobs.close()

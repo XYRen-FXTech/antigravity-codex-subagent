@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import lockfile from 'proper-lockfile'
@@ -14,8 +15,9 @@ const checkCommand = /\b(?:npm (?:run )?(?:test|lint|build)|node --test|pnpm (?:
 
 function text(value, limit) {
   if (typeof value !== 'string') return ''
-  return value.replace(/(?:sediment:\/\/|https:\/\/[^/\s]+\.oaiusercontent\.com\/)[^\s]+/gi, '[private resource]')
-    .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '').slice(0, limit)
+  const clean = value.replace(/(?:sediment:\/\/|https:\/\/[^/\s]+\.oaiusercontent\.com\/)[^\s]+/gi, '[private resource]')
+    .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '')
+  return limit === undefined ? clean : clean.slice(0, limit)
 }
 
 async function modelCatalog(peer) {
@@ -41,10 +43,17 @@ function validateEffort(model, effort) {
   }
 }
 
+function limitWindow(window) {
+  if (!Number.isFinite(window?.usedPercent)) return
+  const { usedPercent, windowDurationMins, resetsAt } = window
+  return { usedPercent, remainingPercent: Math.max(0, 100 - usedPercent), windowDurationMins, resetsAt }
+}
+
 export class Jobs {
   #local = new Map()
   #threads = new Map()
   #events = new EventEmitter().setMaxListeners(0)
+  #watching = new Set()
   #peer
   #ready
 
@@ -62,6 +71,20 @@ export class Jobs {
       model: item.model, displayName: item.displayName, isDefault: item.isDefault,
       defaultReasoningEffort: item.defaultReasoningEffort, supportedReasoningEfforts: reasoningOptions(item),
     })) }
+  }
+
+  async usage() {
+    const peer = await this.#connection()
+    const data = await peer.request('account/rateLimits/read', { excludeResetCreditDetails: true }, { optional: true })
+    const groups = Object.entries(data.rateLimitsByLimitId ?? {})
+    if (!groups.length && data.rateLimits) groups.push([data.rateLimits.limitId ?? 'codex', data.rateLimits])
+    return {
+      ordinaryUsageAllowed: data.ordinaryUsageAllowed ?? undefined,
+      limits: groups.map(([id, group]) => ({
+        id, name: group.limitName ?? undefined,
+        primary: limitWindow(group.primary), secondary: limitWindow(group.secondary),
+      })).filter(group => group.primary || group.secondary),
+    }
   }
 
   start({ workspace, task, images, model, reasoning_effort: effort, additional_workspaces = [], temporary = false,
@@ -160,13 +183,13 @@ export class Jobs {
     job.cancelRequested = false
     this.#update(job, {
       status: 'starting', turnId: undefined, message: undefined, reason: undefined,
-      summary: undefined, changedFiles: [], checks: [],
+      summary: undefined, usage: undefined, changedFiles: [], checks: [],
       artifacts: undefined, artifactStatus: undefined,
     })
     return { job, input }
   }
 
-  async wait({ task_id, after, wait_ms = 0 }, signal) {
+  async wait({ task_id, after, wait_ms = 0, summary_offset, summary_length }, signal) {
     let state = this.#get(task_id).state
     // Other MCP connections can read a stored task, but only its owner observes
     // live events. Those readers get a snapshot and may check it again.
@@ -180,7 +203,44 @@ export class Jobs {
       }
       state = this.#get(task_id).state
     }
+    if (state.summary && (summary_offset !== undefined || summary_length !== undefined)) {
+      // Explicit recovery for hosts with small tool output budgets. Never page by default.
+      const chars = Array.from(state.summary)
+      const start = summary_offset ?? 0
+      const end = Math.min(chars.length, start + (summary_length ?? 4000))
+      return { ...state, summary: chars.slice(start, end).join(''), summaryLength: chars.length,
+        nextOffset: end < chars.length ? end : null }
+    }
     return { ...state }
+  }
+
+  async watch({ task_id }, signal) {
+    let job = this.#get(task_id)
+    if (!active.has(job.state.status)) return { ...job.state }
+    const lease = job.state.leaseId
+    if (this.#watching.has(lease)) throw new Error('This turn already has a completion watch.')
+    this.#watching.add(lease)
+    // Leave time for Antigravity to deliver the result before its MCP timeout.
+    const timeout = AbortSignal.timeout(21_540_000)
+    const stop = signal ? AbortSignal.any([timeout, signal]) : timeout
+    try {
+      while (active.has(job.state.status)) {
+        if (job.release) {
+          await once(this.#events, task_id, { signal: stop })
+        } else {
+          // Only the owner gets live events. Another connection can observe the saved receipt.
+          await delay(2000, undefined, { signal: stop })
+          job = this.#get(task_id)
+          if (job.state.leaseId !== lease) throw new Error('The watched turn was superseded. Check codex_wait.')
+        }
+      }
+      return { ...job.state }
+    } catch (error) {
+      if (!timeout.aborted || signal?.aborted) throw error
+      return { ...job.state, message: 'Watch expired. Call codex_watch again for this task. Do not restart it.' }
+    } finally {
+      this.#watching.delete(lease)
+    }
   }
 
   async cancel({ task_id }) {
@@ -508,6 +568,14 @@ export class Jobs {
   #event({ method, params }) {
     const job = this.#threads.get(params?.threadId)
     if (!job?.release || job.finalizing) return
+    if (method === 'thread/tokenUsage/updated' && params.turnId === job.state.turnId) {
+      const usage = params.tokenUsage
+      if (Number.isSafeInteger(usage?.last?.totalTokens)) {
+        this.#update(job, { usage: { lastTokens: usage.last.totalTokens,
+          contextWindow: usage.modelContextWindow ?? null, totalTokens: usage.total?.totalTokens } })
+      }
+      return
+    }
     if (method === 'model/rerouted' && typeof params.toModel === 'string') {
       this.#update(job, { model: params.toModel })
       return
@@ -542,7 +610,7 @@ export class Jobs {
     if (method !== 'item/completed' || params.turnId !== job.state.turnId) return
     const item = params.item
     if (item.type === 'mcpToolCall' && !job.cancelRequested && job.state.status === 'running') job.delivery?.capture(item)
-    if (item.type === 'agentMessage') this.#update(job, { summary: text(item.text, 3500) })
+    if (item.type === 'agentMessage') this.#update(job, { summary: text(item.text) })
     if (item.type === 'fileChange' && item.status === 'completed') {
       const files = new Set(job.state.changedFiles)
       for (const change of item.changes ?? []) {

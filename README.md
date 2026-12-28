@@ -1,6 +1,6 @@
 # Antigravity Codex Subagent
 
-Gemini 负责需求讨论、视觉设计、资料梳理和验收，Codex 负责代码实现与测试。常规后端开发优先用 Sol，复杂系统、数学和算法攻坚优先用 Astra。插件从当前 Codex 账号的可用模型中选取相应版本，也支持用户指定模型和推理等级。
+Gemini 负责需求讨论、视觉设计、资料梳理和验收，Codex 负责代码实现与测试。Gemini 按当次任务难度从当前账号的可用模型中选择，中低难度优先用 Sol，中高难度优先用 Astra。用户指定的模型与推理等级优先。插件不维护历史选模数据库。
 
 桌面版通过插件开关管理，底层使用本地 stdio MCP 和官方 Codex App Server。
 
@@ -20,14 +20,21 @@ Gemini 负责需求讨论、视觉设计、资料梳理和验收，Codex 负责�
 - `codex_start` 接收任务目标、范围、验收条件和可选的工作区内截图，立即返回任务 ID。省略目录参数时优先使用 Antigravity 当前项目，首个目录作主工作目录。无项目且未指定目录时，会为这项任务分配独立的空目录，返回 `temporaryWorkspace: true`。可以指定 `workspace` 和 `additional_workspaces`，额外目录传入空列表时只使用主目录。
 - `codex_send` 可向运行中的轮次追加指令，轮次结束后用同一个 Codex 会话继续。
 - `codex_expand_workspace` 为现有任务加入目录。正在运行的轮次继续使用原范围，下一次 `codex_send` 开启新轮次时采用新范围。
-- `codex_wait` 查询状态，或用返回的游标等待最多 20 秒。完成后返回文件、相关验证命令的退出状态和 Codex 摘要。
+- `codex_watch` 用任务 ID 等待本轮完成、失败、中断或需要人工处理。每次启动新轮次调用一次，运行中追加指令沿用原来的等待。支持后台工具的 Antigravity 会在结果就绪时通知主 Agent。取消等待不影响执行。
+- `codex_wait` 按需查询状态，或用游标等待最多 20 秒。可在后台等待期间检查进度。两个工具都返回 Codex 最近一条自然语言消息、改动文件和相关验证命令的退出状态。
+- `codex_usage` 按需查询 Codex 返回的账户额度窗口、剩余比例和重置时间。插件不据此自动降档。任务状态中的 `usage.lastTokens` 与 `usage.contextWindow` 可估算本轮最近一次采样的上下文占用，`totalTokens` 为线程累计量。未上报时不做猜测。
+- `codex_monitor` 在支持 MCP Apps 的 Antigravity 桌面端按需打开只读侧栏。告诉 Gemini「打开这次 Codex 任务的监控面板」，也可从侧栏插件菜单打开后粘贴任务 ID。面板通过 MCP 每四秒读取活动任务的状态，不调用模型。仅点击「查看额度」时查询账号额度。
 - `codex_cancel` 中断当前轮次，保留已有改动和会话供核对。
 - `codex_delete` 接受 `codex_start` 返回的 `task_id`。它释放空闲的临时会话，或通过 Codex 的 `thread/delete` 永久删除由本插件创建的持久会话及其派生子会话。插件会清掉结果摘要与工作区信息，仅保留任务 ID、状态和游标以支持重复调用。工作区文件保留。
 - `codex_close` 用于保留任务结果。持久会话会被归档，临时会话会被释放。仍可通过 `codex_wait` 查看结果。运行中或等待审批的任务需先结束，才能清理。
 
 `codex_start.model` 接受模型列表中的 ID，例如 `gpt-6.2-astra`，并可用 `reasoning_effort` 指定该模型支持的等级。省略模型时使用本机 Codex 默认模型。选定模型但省略推理等级时，优先使用本机配置中该模型支持的等级，随后使用模型自身默认值。显式选择会随任务保留，轮次结束后可用 `codex_send` 更换。切换模型时省略等级，会按新模型重新选择。任务状态会返回 Codex 确认的 `model` 和 `reasoningEffort`。显式指定的模型或等级不可用时，该轮次会报错。
 
-MCP 与 Codex 保持连接时，任务可在 Gemini 对话交互期间继续运行。Gemini 主动查询结果。后台完成事件不会自动开启新的 Gemini 轮次。临时会话通过原连接连续追问。MCP 或 Codex 后端重启后仍可查询插件保存的任务状态，但无法恢复临时会话的上下文。
+典型流程为 `codex_start` → `codex_watch` → Gemini 验收。需要返工时用 `codex_send` 开始下一轮，再调用一次 `codex_watch`。等待通过 [Antigravity 的 MCP 后台工具](https://antigravity.google/docs/mcp/) 实现，任务 ID 立即可用。仅启动任务不会注册通知。单次等待接近六小时时返回续等提示，继续等待原任务即可。若宿主不支持后台执行，工具可能前台等待，也可以改用 `codex_wait`。
+
+插件保留 Codex 最后一条自然语言消息的全文，不要求固定格式。仍过滤私有资源链接与控制字符。若宿主截断工具显示，在开启下一轮或删除任务前，用 `codex_wait` 传入 `summary_offset: 0`，再按 `nextOffset` 读取至 null。显式分段默认每段 4,000 个 Unicode 码点，`summary_length` 可调整段长。默认不分段。
+
+临时会话通过原连接连续追问。MCP 或 Codex 后端重启后原等待会中断，仍可查询插件保存的任务状态，但无法恢复临时会话的上下文。
 
 需要跨重启续跑或保留完整对话时，用 `codex_start` 的 `persist: true` 创建持久会话。这种会话可能显示在 Codex 侧栏。插件也支持旧版本创建的持久任务。对持久会话执行永久删除前会核实创建来源、会话 ID、工作目录和空闲状态。升级本身不会清理已有对话。若 Codex 版本缺少删除接口，请更新本机 Codex 后重试。
 
@@ -47,7 +54,7 @@ MCP 与 Codex 保持连接时，任务可在 Gemini 对话交互期间继续运�
 
 Codex 使用本地 ChatGPT 登录和 `workspace-write` 沙箱。新建和续跑的委派会话默认使用 `on-request` 与 Codex 原生「帮我批准」(`auto_review`)。插件按任务工作目录读取 Codex 配置，优先使用显式设置的 `approval_policy` 和 `approvals_reviewer`，组织策略由 Codex 执行。任务状态中的 `approvalsReviewer` 是 Codex 返回的实际审查模式。仍需用户处理的动作会返回 `approval_required`，桥接器取消该请求并交给用户决定下一步。
 
-写入范围重叠的项目一次只运行一个活动任务。插件数据目录保存任务范围、恢复信息和简短结果；Codex 自己管理会话和认证。
+写入范围重叠的项目一次只运行一个活动任务。插件不自动创建 Git 工作树。插件数据目录保存任务范围、恢复信息和本轮最近一条自然语言消息。Codex 自己管理会话和认证。
 
 `codex_start.task` 和 `codex_send.message` 每次最多接受 48,000 个字符。每次调用还可以传四张主工作区内的参考图，每张至多 10 MiB。桥接器能接收至多 32 MiB 的单条 App Server 消息，包括内嵌的 Base64 图片事件。
 

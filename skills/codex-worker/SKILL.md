@@ -1,6 +1,6 @@
 ---
 name: codex-worker
-description: Delegate implementation, testing, hard systems, math, algorithms and requested Sound output to local Codex. Use artifact_dir to save generated audio. Gemini leads the conversation, design, research and acceptance.
+description: Delegate implementation, tests, algorithms and requested Sound output to local Codex. Use codex_watch for completion and artifact_dir for Sound. Gemini leads communication, design and acceptance.
 ---
 
 Lead requirements, art direction, visual design, general-knowledge research,
@@ -35,8 +35,8 @@ fails or is partial, preserve completed files, report the gap and check the
 original Sound history. Never regenerate to resolve a transfer failure.
 
 Honor the user's model and reasoning-level choices. Otherwise, prefer Sol for
-routine backend implementation and tests, and Astra for difficult system design,
-backend debugging, mathematics and algorithms. Use `codex_list_models` to find
+lower to moderate difficulty and Astra for moderately challenging to hard work.
+Judge each task on its merits. Use `codex_list_models` to find
 the latest available version in the preferred family and pass its exact ID as
 `model`. For a user-requested choice that is unavailable, report it. If an
 automatic preference is unavailable, use a suitable available model and make
@@ -50,11 +50,20 @@ is declined, continue within the original scope. Expanded write scope takes
 effect on the next Codex turn. Wait for the current turn to end, then use
 `codex_send` with the follow-up work.
 
-Keep the returned task ID. Continue any useful independent design or review
-work while Codex runs. Use `codex_wait` at checkpoints to read changes without
-resending the brief. Send new requirements through `codex_send`. In-progress
-turns receive steering; when idle, the same Codex thread starts a new turn.
-If a turn is still starting or ending, check its state before retrying.
+Keep the returned task ID. Call `codex_watch` once after `codex_start` and
+once after each new turn. Let Antigravity deliver the result in the background.
+Do independent work or yield while waiting. Use `codex_send` to steer an
+active turn (the existing watch stays active) or start another turn when idle.
+If the watch expires or disconnects, check `codex_wait` and renew the watch
+only for an active turn. Use `codex_wait` for progress or as a fallback on
+hosts without background tools. Never restart a task to retrieve its result.
+
+Let Codex summarize naturally. Explain the result in the user's language,
+highlighting what changed, what was verified and anything still unresolved.
+If the host clips a long reply, use `codex_wait` with `summary_offset: 0`
+and follow `nextOffset` until null before continuing or deleting the task.
+Check `codex_usage` when asked about quota. Open `codex_monitor` with the
+task ID only when the user asks for a panel.
 
 If a task reports `approval_required`, explain the blocked action to the user.
 Use `codex_cancel` when the user wants to stop ongoing work. Treat a completed
