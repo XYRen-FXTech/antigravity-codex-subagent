@@ -3,5 +3,5 @@
   "name": "codex-subagent",
   "displayName": "Codex Subagent",
   "description": "Gemini leads communication, design and acceptance. Use Sol for straightforward work and Astra for more demanding work. Call codex_watch once per new turn for background completion. Use artifact_dir for requested Sound files. Delete in-memory tasks after final acceptance.",
-  "version": "0.5.0"
+  "version": "0.5.1"
 }

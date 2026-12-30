@@ -30,7 +30,9 @@ export class AppServer extends EventEmitter {
 
   async initialize() {
     await this.request('initialize', {
-      clientInfo: { name: originator, title: 'Antigravity Codex Subagent', version: '0.5.0' },
+      clientInfo: { name: originator, title: 'Antigravity Codex Subagent', version: '0.5.1' },
+      // thread/read returns a versioned readState only to opted-in clients.
+      capabilities: { experimentalApi: true },
     })
     this.#write({ method: 'initialized' })
     const result = await this.request('account/read', { refreshToken: false })
@@ -42,10 +44,10 @@ export class AppServer extends EventEmitter {
     const id = ++this.#sequence
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        // A slow read-only quota check must not interrupt running turns.
+        // A slow optional request must not interrupt unrelated running turns.
         if (!optional) return this.close('Codex App Server request timed out.')
         this.#pending.delete(id)
-        reject(new Error('Codex usage is temporarily unavailable.'))
+        reject(new Error('Codex App Server request timed out: ' + method))
       }, 30_000)
       this.#pending.set(id, { resolve, reject, timer })
       this.#write({ id, method, params })
@@ -115,6 +117,7 @@ export class AppServer extends EventEmitter {
           if (message.error) {
             const error = new Error('Codex rejected an App Server request (' + message.error.code + ').')
             error.code = message.error.code
+            if (message.error.data?.reason === 'readStateConflict') error.reason = 'readStateConflict'
             pending.reject(error)
           } else pending.resolve(message.result)
         }

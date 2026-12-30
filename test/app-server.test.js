@@ -16,6 +16,30 @@ function fixture(t) {
   return { peer, child }
 }
 
+test('opt in to read receipts and surface revision conflicts without forwarding thread data', async t => {
+  const { peer, child } = fixture(t)
+  const requests = []
+  child.stdin.on('data', data => {
+    const msg = JSON.parse(data)
+    requests.push(msg)
+    if (msg.method === 'initialize' || msg.method === 'account/read') {
+      const result = msg.method === 'initialize' ? {} : { account: { type: 'chatgpt' } }
+      child.stdout.write(JSON.stringify({ id: msg.id, result }) + '\n')
+    } else if (msg.method === 'thread/readState/update') {
+      const error = { code: -32600, data: { reason: 'readStateConflict', readState: { revision: 'private' } } }
+      child.stdout.write(JSON.stringify({ id: msg.id, error }) + '\n')
+    }
+  })
+  await peer.initialize()
+  assert.equal(requests[0].params.capabilities.experimentalApi, true)
+  await assert.rejects(peer.request('thread/readState/update', {}), error => {
+    assert.equal(error.reason, 'readStateConflict')
+    assert.equal(error.data, undefined)
+    assert.doesNotMatch(error.message, /private/)
+    return true
+  })
+})
+
 test('large image events can span reads and do not interrupt following responses', async t => {
   const { peer, child } = fixture(t)
   const image = Buffer.alloc(10 * MiB, 0xa5).toString('base64')

@@ -75,6 +75,7 @@ After verifying the result and deciding that no further turns are needed,
 save any useful conclusions in your response or work product, then call
 `codex_delete` for that task ID. This releases an in-memory chat or permanently
 deletes a saved chat and its Codex descendants, and clears the task result.
+If cleanup reports a changed chat, review the new activity before trying again.
 Keep the task open while follow-up is possible. If the user wants to retain
 the result, use `codex_close` to keep the result and archive a saved chat.
 Limit cleanup to tasks you were assigned to manage. Wait for active work to

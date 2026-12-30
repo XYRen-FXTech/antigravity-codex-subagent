@@ -149,7 +149,7 @@ addEventListener('message', ({ source, data }) => {
     pending.delete(data.id)
   }
 })
-request('ui/initialize', { appInfo: { name: 'Codex Monitor', version: '0.5.0' }, appCapabilities: {}, protocolVersion: '2026-01-26' })
+request('ui/initialize', { appInfo: { name: 'Codex Monitor', version: '0.5.1' }, appCapabilities: {}, protocolVersion: '2026-01-26' })
   .then(() => send('ui/notifications/initialized', {}))
   .catch(error => { $('#hint').textContent = error.message })
 </script>

@@ -310,9 +310,9 @@ export class Jobs {
   async #deleteSaved(job) {
     const { threadId, workspace } = job.state
     const peer = await this.#connection()
-    let thread
+    let snapshot
     try {
-      thread = (await peer.request('thread/read', { threadId })).thread
+      snapshot = await peer.request('thread/read', { threadId })
     } catch (error) {
       // A previous delete can succeed even if its response or the receipt was lost.
       if (!job.state.deletePending) throw error
@@ -322,6 +322,7 @@ export class Jobs {
       }
       return
     }
+    const { thread, readState } = snapshot
     if (thread?.id !== threadId || thread.ephemeral !== false || thread.originator !== originator
       || thread.parentThreadId || thread.forkedFromId || typeof thread.cwd !== 'string'
       || relative(thread.cwd, workspace) !== '') {
@@ -329,6 +330,26 @@ export class Jobs {
     }
     if (!['idle', 'notLoaded', 'systemError'].includes(thread.status?.type)) {
       throw new Error('Codex has not confirmed that the chat is idle.')
+    }
+    // Older servers and ineligible threads provide no receipt. A deleted thread
+    // can no longer be marked read, so acknowledge the verified root first.
+    if (readState?.firstUnread != null) {
+      if (typeof readState.revision !== 'string' || !readState.revision) {
+        throw new Error('Codex did not return a usable read-state revision. The chat was not deleted.')
+      }
+      try {
+        const reply = await peer.request('thread/readState/update', {
+          threadId, expectedRevision: readState.revision, operation: { type: 'read' },
+        }, { optional: true })
+        if (reply?.readState?.firstUnread !== null) {
+          throw new Error('Codex did not confirm the read state. The chat was not deleted.')
+        }
+      } catch (error) {
+        if (error.reason === 'readStateConflict') {
+          throw new Error('This chat changed before cleanup. Review it again before requesting deletion. Do not retry automatically.')
+        }
+        if (error.code !== -32601) throw error
+      }
     }
     this.#update(job, { deletePending: true }, true)
     try {

@@ -416,7 +416,7 @@ test('legacy close keeps an ephemeral task summary without adding an archive', a
   assert.equal(closed.summary, 'Save only this summary.')
   assert.equal(peer.requests.at(-1).method, 'thread/unsubscribe')
   assert.equal((await jobs.delete({ task_id: task.id })).deleted, true)
-  assert(!peer.requests.some(item => ['thread/archive', 'thread/delete'].includes(item.method)))
+  assert(!peer.requests.some(item => ['thread/archive', 'thread/readState/update', 'thread/delete'].includes(item.method)))
 })
 
 test('legacy saved chats require matching Codex ownership and cannot be deleted while active', async t => {
@@ -432,7 +432,8 @@ test('legacy saved chats require matching Codex ownership and cannot be deleted 
   writeFileSync(file, JSON.stringify(legacy))
   const read = { id: 'thread-a', ephemeral: false, cwd: root, originator: 'desktop', status: { type: 'idle' } }
   const request = peer.request.bind(peer)
-  peer.request = (method, params) => method === 'thread/read' ? { thread: read } : request(method, params)
+  peer.request = (method, params) => method === 'thread/read'
+    ? { thread: read, readState: { firstUnread: null, revision: 'already-read' } } : request(method, params)
   await assert.rejects(jobs.delete(task), /verify/)
   read.originator = 'antigravity_codex_subagent'
   read.status.type = 'active'
@@ -441,7 +442,78 @@ test('legacy saved chats require matching Codex ownership and cannot be deleted 
   read.status.type = 'notLoaded'
   assert.equal((await jobs.delete(task)).deleted, true)
   assert.deepEqual(peer.requests.at(-1), { method: 'thread/delete', params: { threadId: 'thread-a' } })
+  assert(!peer.requests.some(item => item.method === 'thread/readState/update'))
   assert.equal(peer.requests.some(item => item.method === 'thread/archive'), false)
+})
+
+async function savedForCleanup(t, update) {
+  const { jobs, peer, root } = fixture(t)
+  const state = await running(jobs)
+  peer.complete()
+  const task = { task_id: state.id }
+  const snapshot = {
+    thread: { id: state.threadId, originator: 'antigravity_codex_subagent', cwd: root, ephemeral: false, status: { type: 'idle' } },
+    readState: { revision: 'opaque-revision', firstUnread: { type: 'turn', turnId: state.turnId } },
+  }
+  const calls = []
+  peer.request = async (method, params) => {
+    calls.push({ method, params })
+    if (method === 'thread/read') return snapshot
+    if (method === 'thread/readState/update') return update()
+    if (method === 'thread/delete') return {}
+    throw new Error('Unexpected cleanup request: ' + method)
+  }
+  return { jobs, task, calls, snapshot }
+}
+
+test('mark only the verified saved root read before permanent deletion', async t => {
+  const { jobs, task, calls, snapshot } = await savedForCleanup(t,
+    () => ({ readState: { firstUnread: null, revision: 'after' } }))
+  snapshot.thread.originator = 'desktop'
+  await assert.rejects(jobs.delete(task), /verify/)
+  snapshot.thread.originator = 'antigravity_codex_subagent'
+  snapshot.thread.status.type = 'active'
+  await assert.rejects(jobs.delete(task), /idle/)
+  assert.deepEqual(calls.map(c => c.method), ['thread/read', 'thread/read'])
+  snapshot.thread.status.type = 'idle'
+  const result = await jobs.delete(task)
+  assert.equal(result.deleted, true)
+  assert.deepEqual(await jobs.delete(task), result)
+  assert.deepEqual(calls.slice(2), [
+    { method: 'thread/read', params: { threadId: 'thread-a' } },
+    { method: 'thread/readState/update', params: {
+      threadId: 'thread-a', expectedRevision: 'opaque-revision', operation: { type: 'read' },
+    } },
+    { method: 'thread/delete', params: { threadId: 'thread-a' } },
+  ])
+})
+
+test('no delete or blind retry when an unread receipt changes or is not acknowledged', async t => {
+  const { jobs, task, calls, snapshot } = await savedForCleanup(t, () => {
+    if (snapshot.readState.revision === 'opaque-revision') {
+      throw Object.assign(new Error('conflict'), { code: -32600, reason: 'readStateConflict' })
+    }
+    return {}
+  })
+  await assert.rejects(jobs.delete(task), /changed before cleanup/)
+  assert.equal(calls.length, 2)
+  assert.equal((await jobs.wait(task)).deletePending, undefined)
+  snapshot.readState.revision = 'newer'
+  await assert.rejects(jobs.delete(task), /did not confirm/)
+  assert.equal(calls.length, 4)
+  assert.equal(calls.at(-1).params.expectedRevision, 'newer')
+  delete snapshot.readState.revision
+  await assert.rejects(jobs.delete(task), /usable read-state revision/)
+  assert.equal(calls.at(-1).method, 'thread/read')
+  assert(!calls.some(c => c.method === 'thread/delete'))
+})
+
+test('older servers without read-state updates still support cleanup', async t => {
+  const { jobs, task, calls } = await savedForCleanup(t, () => {
+    throw Object.assign(new Error('not supported'), { code: -32601 })
+  })
+  assert.equal((await jobs.delete(task)).deleted, true)
+  assert.equal(calls.at(-1).method, 'thread/delete')
 })
 
 test('a lost delete response is reconciled on retry without another delete', async t => {
@@ -477,6 +549,7 @@ test('only an explicit close archives an idle task and leaves its result availab
   const closed = await jobs.archive({ task_id: first.id })
   assert.equal(closed.archived, true)
   assert.equal(closed.status, 'completed')
+  assert(!peer.requests.some(item => item.method === 'thread/readState/update'))
   assert.deepEqual(peer.requests.at(-1), { method: 'thread/archive', params: { threadId: 'thread-a' } })
   const another = new Jobs(config, () => assert.fail('An archived task must not reopen Codex.'))
   assert.equal((await another.wait({ task_id: first.id })).summary, 'Finished work.')
