@@ -122,7 +122,9 @@ $('#quota').onclick = async () => {
   try {
     const usage = await call('codex_usage')
     const rows = []
+    if (usage.planName) rows.push('订阅 · ' + usage.planName)
     if (usage.ordinaryUsageAllowed === false) rows.push('账户当前不可使用常规额度')
+    if (!usage.limits.length) rows.push('未提供额度窗口')
     for (const group of usage.limits) {
       for (const w of [group.primary, group.secondary].filter(Boolean)) {
         const m = w.windowDurationMins
@@ -132,7 +134,7 @@ $('#quota').onclick = async () => {
       }
     }
     $('#limits').style.whiteSpace = 'pre-line'
-    $('#limits').textContent = rows.join('\n') || '未提供额度窗口'
+    $('#limits').textContent = rows.join('\n')
   } catch (error) { $('#limits').textContent = error.message }
   finally { $('#quota').disabled = false }
 }
@@ -149,7 +151,7 @@ addEventListener('message', ({ source, data }) => {
     pending.delete(data.id)
   }
 })
-request('ui/initialize', { appInfo: { name: 'Codex Monitor', version: '0.5.1' }, appCapabilities: {}, protocolVersion: '2026-01-26' })
+request('ui/initialize', { appInfo: { name: 'Codex Monitor', version: '0.5.2' }, appCapabilities: {}, protocolVersion: '2026-01-26' })
   .then(() => send('ui/notifications/initialized', {}))
   .catch(error => { $('#hint').textContent = error.message })
 </script>

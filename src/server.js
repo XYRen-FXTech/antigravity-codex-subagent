@@ -9,7 +9,7 @@ import { takeWorkspaceContext } from './workspace-context.js'
 
 const config = settings()
 const jobs = new Jobs(config)
-const server = new McpServer({ name: 'antigravity-codex-subagent', version: '0.5.1' })
+const server = new McpServer({ name: 'antigravity-codex-subagent', version: '0.5.2' })
 const taskId = z.string().uuid().describe('Task ID returned by codex_start.')
 const images = z.array(z.string().min(1).max(320)).max(4).optional()
   .describe('Optional workspace-relative image paths for this instruction.')
@@ -18,7 +18,7 @@ const directories = z.array(z.string().min(1).max(768)).max(32)
 const model = z.string().trim().regex(/^[a-z0-9][a-z0-9._-]{0,119}$/i).optional()
   .describe('Exact model ID from codex_list_models. Omit to use the task or local default.')
 const reasoning_effort = z.string().trim().regex(/^[a-z][a-z0-9_-]{0,31}$/).optional()
-  .describe('Reasoning effort supported by the selected model. See codex_list_models.')
+  .describe('Choose a supported effort explicitly. For medium tasks, consider Astra at medium or low. See codex_list_models.')
 const workspace_context = z.string().uuid().optional().describe('Internal Antigravity hook data. Leave unset.')
 const artifact_dir = z.string().trim().min(1).max(768).optional()
   .describe('For user-requested Sound files, save this turn’s generated results in a relative directory in the primary workspace. Check codex_wait.artifacts. Omit for ordinary tasks.')
@@ -49,8 +49,8 @@ function tool(name, description, inputSchema, handler, readOnly = false, _meta) 
     })
 }
 
-tool('codex_list_models', 'List models and supported reasoning levels currently available to the signed-in Codex account.', {}, () => jobs.listModels(), true)
-tool('codex_usage', 'Check remaining Codex account quota by window on request. Context usage is included in codex_wait and codex_watch.', {}, () => jobs.usage(), true)
+tool('codex_list_models', 'List available models and reasoning levels with the current plan and quota when available. Consider Astra at moderate effort for medium tasks.', {}, () => jobs.listModels(), true)
+tool('codex_usage', 'Refresh the Codex subscription tier and remaining account quota by window. For task context usage see codex_wait or codex_watch.', {}, () => jobs.usage(), true)
 tool('codex_start', 'Start an in-memory Codex task in the active project or a temporary directory. Call codex_watch once with the task ID. Use codex_delete after final acceptance.',
   { workspace: z.string().min(1).max(768).optional().describe('Primary absolute directory. Omit to use the active project or start without a project.'),
     additional_workspaces: directories.optional().describe('Additional absolute directories. Defaults to the other active project roots. Pass [] for only the primary root.'),

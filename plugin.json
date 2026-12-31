@@ -2,6 +2,6 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "codex-subagent",
   "displayName": "Codex Subagent",
-  "description": "Gemini leads communication, design and acceptance. Use Sol for straightforward work and Astra for more demanding work. Call codex_watch once per new turn for background completion. Use artifact_dir for requested Sound files. Delete in-memory tasks after final acceptance.",
-  "version": "0.5.1"
+  "description": "Gemini leads communication, design and acceptance. Prefer Sol for routine work. Consider Astra at low or medium effort for medium tasks and increase effort for harder work. Check models and quota with codex_list_models. Call codex_watch once per turn. Use artifact_dir for Sound. Delete tasks after final acceptance.",
+  "version": "0.5.2"
 }

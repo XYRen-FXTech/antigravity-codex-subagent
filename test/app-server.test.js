@@ -40,6 +40,16 @@ test('opt in to read receipts and surface revision conflicts without forwarding 
   })
 })
 
+test('a late optional usage reply cannot disrupt other requests', async t => {
+  const { peer, child } = fixture(t)
+  const usage = peer.request('account/rateLimits/read', {}, { optional: true, timeoutMs: 10 })
+  const catalog = peer.request('model/list', {})
+  await assert.rejects(usage, /timed out/)
+  child.stdout.write('{"id":1,"result":{"late":true}}\n{"id":2,"result":{"data":[]}}\n')
+  assert.deepEqual(await catalog, { data: [] })
+  assert.equal(child.kill.mock.callCount(), 0)
+})
+
 test('large image events can span reads and do not interrupt following responses', async t => {
   const { peer, child } = fixture(t)
   const image = Buffer.alloc(10 * MiB, 0xa5).toString('base64')

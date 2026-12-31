@@ -43,10 +43,16 @@ function validateEffort(model, effort) {
   }
 }
 
+// Keep the original account code alongside the display label for newer plans.
+const planNames = new Map([
+  ['prolite', 'Pro 100'], ['pro', 'Pro 200'], ['promax', 'Pro 500'],
+  ['free', 'Free'], ['go', 'Go'], ['plus', 'Plus'],
+])
+
 function limitWindow(window) {
   if (!Number.isFinite(window?.usedPercent)) return
   const { usedPercent, windowDurationMins, resetsAt } = window
-  return { usedPercent, remainingPercent: Math.max(0, 100 - usedPercent), windowDurationMins, resetsAt }
+  return { usedPercent, remainingPercent: Math.min(100, Math.max(0, 100 - usedPercent)), windowDurationMins, resetsAt }
 }
 
 export class Jobs {
@@ -66,19 +72,28 @@ export class Jobs {
   }
 
   async listModels() {
-    const models = await modelCatalog(await this.#connection())
-    return { models: models.map(item => ({
+    const peer = await this.#connection()
+    // Only interactive discovery needs quota context. Starting or steering a
+    // task still uses modelCatalog directly and never waits for a quota read.
+    const [models, usage] = await Promise.all([
+      modelCatalog(peer),
+      this.usage({ timeoutMs: 2500 }).catch(() => null),
+    ])
+    return { usage, models: models.map(item => ({
       model: item.model, displayName: item.displayName, isDefault: item.isDefault,
       defaultReasoningEffort: item.defaultReasoningEffort, supportedReasoningEfforts: reasoningOptions(item),
     })) }
   }
 
-  async usage() {
+  async usage({ timeoutMs } = {}) {
     const peer = await this.#connection()
-    const data = await peer.request('account/rateLimits/read', { excludeResetCreditDetails: true }, { optional: true })
+    const data = await peer.request('account/rateLimits/read', { excludeResetCreditDetails: true }, { optional: true, timeoutMs })
     const groups = Object.entries(data.rateLimitsByLimitId ?? {})
     if (!groups.length && data.rateLimits) groups.push([data.rateLimits.limitId ?? 'codex', data.rateLimits])
+    const planType = data.rateLimitsByLimitId?.codex?.planType ?? data.rateLimits?.planType
+      ?? groups.find(([, group]) => group.planType)?.[1].planType ?? null
     return {
+      planType, planName: planNames.get(planType) ?? planType,
       ordinaryUsageAllowed: data.ordinaryUsageAllowed ?? undefined,
       limits: groups.map(([id, group]) => ({
         id, name: group.limitName ?? undefined,

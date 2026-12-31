@@ -34,15 +34,18 @@ the saved paths automatically. Omit `artifact_dir` during processing. If deliver
 fails or is partial, preserve completed files, report the gap and check the
 original Sound history. Never regenerate to resolve a transfer failure.
 
-Honor the user's model and reasoning-level choices. Otherwise, prefer Sol for
-lower to moderate difficulty and Astra for moderately challenging to hard work.
-Judge each task on its merits. Use `codex_list_models` to find
-the latest available version in the preferred family and pass its exact ID as
-`model`. For a user-requested choice that is unavailable, report it. If an
-automatic preference is unavailable, use a suitable available model and make
-the choice clear. Select `reasoning_effort` from that model's supported levels
-and verify the actual model and effort in task status. To change either setting
-on the same task, wait for the active turn to end and use `codex_send`.
+Honor the user's model, effort and budget preferences. Prefer Sol for routine
+work and Astra for hard problems. For medium tasks, consider Astra at `medium`
+or `low` effort when stronger reasoning helps. Lower effort may suffice and
+save quota. Reserve `xhigh` and above for work that warrants it.
+
+Use `codex_list_models` to select the latest suitable model. Its `usage`
+includes the plan, remaining percentages and reset times when available.
+Weigh those alongside task difficulty. Missing usage means unknown.
+Pass the exact `model` and a supported `reasoning_effort` explicitly and
+check the actual settings in task status. Report unavailable user choices.
+If an automatic choice is unavailable, disclose the alternative. To change
+settings on the same task, use `codex_send` after the current turn ends.
 
 Use `codex_expand_workspace` when an existing task needs another folder. The
 host asks the user to confirm folders outside the current project. If expansion
@@ -62,7 +65,7 @@ Let Codex summarize naturally. Explain the result in the user's language,
 highlighting what changed, what was verified and anything still unresolved.
 If the host clips a long reply, use `codex_wait` with `summary_offset: 0`
 and follow `nextOffset` until null before continuing or deleting the task.
-Check `codex_usage` when asked about quota. Open `codex_monitor` with the
+Use `codex_usage` for a fresh quota check when needed. Open `codex_monitor` with the
 task ID only when the user asks for a panel.
 
 If a task reports `approval_required`, explain the blocked action to the user.

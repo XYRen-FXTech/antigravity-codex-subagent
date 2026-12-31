@@ -30,7 +30,7 @@ export class AppServer extends EventEmitter {
 
   async initialize() {
     await this.request('initialize', {
-      clientInfo: { name: originator, title: 'Antigravity Codex Subagent', version: '0.5.1' },
+      clientInfo: { name: originator, title: 'Antigravity Codex Subagent', version: '0.5.2' },
       // thread/read returns a versioned readState only to opted-in clients.
       capabilities: { experimentalApi: true },
     })
@@ -39,7 +39,7 @@ export class AppServer extends EventEmitter {
     if (result?.account?.type !== 'chatgpt') throw new Error('Codex must be signed in with ChatGPT. Run codex login in your terminal.')
   }
 
-  request(method, params, { optional = false } = {}) {
+  request(method, params, { optional = false, timeoutMs = 30_000 } = {}) {
     if (this.#closed) return Promise.reject(new Error('Codex App Server is disconnected.'))
     const id = ++this.#sequence
     return new Promise((resolve, reject) => {
@@ -48,7 +48,7 @@ export class AppServer extends EventEmitter {
         if (!optional) return this.close('Codex App Server request timed out.')
         this.#pending.delete(id)
         reject(new Error('Codex App Server request timed out: ' + method))
-      }, 30_000)
+      }, timeoutMs)
       this.#pending.set(id, { resolve, reject, timer })
       this.#write({ id, method, params })
     })

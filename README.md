@@ -1,6 +1,6 @@
 # Antigravity Codex Subagent
 
-Gemini 负责需求讨论、视觉设计、资料梳理和验收，Codex 负责代码实现与测试。Gemini 按当次任务难度从当前账号的可用模型中选择，中低难度优先用 Sol，中高难度优先用 Astra。用户指定的模型与推理等级优先。插件不维护历史选模数据库。
+Gemini 负责需求讨论、视觉设计、资料梳理和验收，Codex 负责代码实现与测试。常规任务优先用 Sol，难题优先用 Astra。中等难度也可以选 Astra，按需使用 `medium` 或 `low` 推理等级，减少不必要的消耗。Gemini 可参考订阅级别、剩余额度和重置时间自主决定。用户指定的模型、推理等级和预算偏好优先。
 
 桌面版通过插件开关管理，底层使用本地 stdio MCP 和官方 Codex App Server。
 
@@ -16,13 +16,14 @@ Gemini 负责需求讨论、视觉设计、资料梳理和验收，Codex 负责�
 
 ## 任务流程
 
-- `codex_list_models` 查询已登录 Codex 账户当前可用的模型、各模型支持的推理等级和默认等级。列表实时来自 Codex，随账户权限和模型更新变化。
+- `codex_list_models` 查询已登录 Codex 账户的可用模型、支持的推理等级和默认等级。返回的 `usage` 附带订阅和额度快照。额度查询与模型列表并行，超过 2.5 秒或查询失败时 `usage` 为 null，仍可正常选模。启动和追问不会额外查询额度。
 - `codex_start` 接收任务目标、范围、验收条件和可选的工作区内截图，立即返回任务 ID。省略目录参数时优先使用 Antigravity 当前项目，首个目录作主工作目录。无项目且未指定目录时，会为这项任务分配独立的空目录，返回 `temporaryWorkspace: true`。可以指定 `workspace` 和 `additional_workspaces`，额外目录传入空列表时只使用主目录。
 - `codex_send` 可向运行中的轮次追加指令，轮次结束后用同一个 Codex 会话继续。
 - `codex_expand_workspace` 为现有任务加入目录。正在运行的轮次继续使用原范围，下一次 `codex_send` 开启新轮次时采用新范围。
 - `codex_watch` 用任务 ID 等待本轮完成、失败、中断或需要人工处理。每次启动新轮次调用一次，运行中追加指令沿用原来的等待。支持后台工具的 Antigravity 会在结果就绪时通知主 Agent。取消等待不影响执行。
 - `codex_wait` 按需查询状态，或用游标等待最多 20 秒。可在后台等待期间检查进度。两个工具都返回 Codex 最近一条自然语言消息、改动文件和相关验证命令的退出状态。
-- `codex_usage` 按需查询 Codex 返回的账户额度窗口、剩余比例和重置时间。插件不据此自动降档。任务状态中的 `usage.lastTokens` 与 `usage.contextWindow` 可估算本轮最近一次采样的上下文占用，`totalTokens` 为线程累计量。未上报时不做猜测。
+- `codex_usage` 按需刷新订阅代号 `planType`、显示名 `planName` 和账户额度。每个窗口分别报告剩余百分比 `remainingPercent`、时长 `windowDurationMins`（分钟）和重置时间 `resetsAt`（Unix 秒）。未提供的窗口不代表额度已用完。插件不设置按百分比切换模型的阈值，也不返回邮箱、账户 ID 或付款资料。
+- 任务状态中的 `usage.lastTokens` 与 `usage.contextWindow` 可估算本轮最近一次采样的上下文占用，`totalTokens` 为线程累计量。这些字段独立于订阅额度。
 - `codex_monitor` 在支持 MCP Apps 的 Antigravity 桌面端按需打开只读侧栏。告诉 Gemini「打开这次 Codex 任务的监控面板」，也可从侧栏插件菜单打开后粘贴任务 ID。面板通过 MCP 每四秒读取活动任务的状态，不调用模型。仅点击「查看额度」时查询账号额度。
 - `codex_cancel` 中断当前轮次，保留已有改动和会话供核对。
 - `codex_delete` 接受 `codex_start` 返回的 `task_id`。它释放空闲的临时会话，或通过 Codex 的 `thread/delete` 永久删除由本插件创建的持久会话及其派生子会话。插件会清掉结果摘要与工作区信息，仅保留任务 ID、状态和游标以支持重复调用。工作区文件保留。

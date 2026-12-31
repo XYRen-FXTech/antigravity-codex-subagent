@@ -231,6 +231,75 @@ test('context is per turn and account windows expose only usage data', async t =
   assert.equal((await jobs.usage()).limits[0].primary.resetsAt, 42)
 })
 
+test('discovery includes current subscription and windows without exposing account data', async t => {
+  const { jobs, peer } = fixture(t)
+  const request = peer.request.bind(peer)
+  let usedPercent = 42
+  const queries = []
+  peer.request = async (method, params, options) => {
+    if (method !== 'account/rateLimits/read') return request(method, params)
+    queries.push(options)
+    return {
+      accountId: 'private', rateLimits: { planType: 'pro', primary: { usedPercent: 12 } },
+      rateLimitsByLimitId: { codex: { planType: 'promax', credits: 'private',
+        primary: { usedPercent, windowDurationMins: 10080, resetsAt: 12345 } } },
+    }
+  }
+  const { models, usage } = await jobs.listModels()
+  assert.equal(models[0].model, peer.catalog[0].model)
+  assert.equal(usage.planType, 'promax')
+  assert.equal(usage.planName, 'Pro 500')
+  assert.deepEqual(usage.limits[0].primary,
+    { usedPercent: 42, remainingPercent: 58, windowDurationMins: 10080, resetsAt: 12345 })
+  assert.doesNotMatch(JSON.stringify(usage), /private/)
+  assert.deepEqual(queries, [{ optional: true, timeoutMs: 2500 }])
+  usedPercent = 49
+  assert.equal((await jobs.usage()).limits[0].primary.remainingPercent, 51)
+  assert.equal(queries.length, 2)
+})
+
+test('unknown and missing plan or window values stay distinguishable from zero quota', async t => {
+  const { jobs, peer } = fixture(t)
+  for (const [planType, planName] of [['prolite', 'Pro 100'], ['pro', 'Pro 200'], ['future', 'future'], [null, null]]) {
+    peer.request = async () => ({ rateLimits: { planType, primary: { usedPercent: null } } })
+    const report = await jobs.usage()
+    assert.equal(report.planName, planName)
+    assert.equal(report.planType, planType)
+    assert.deepEqual(report.limits, [])
+  }
+  peer.request = async () => ({ rateLimitsByLimitId: { other: {
+    planType: 'plus', primary: { usedPercent: -1 }, secondary: { usedPercent: 102 },
+  } } })
+  const report = await jobs.usage()
+  assert.equal(report.planName, 'Plus')
+  assert.equal(report.limits[0].primary.remainingPercent, 100)
+  assert.equal(report.limits[0].secondary.remainingPercent, 0)
+})
+
+test('quota failure does not block model selection or override an explicit moderate effort', async t => {
+  const { jobs, peer } = fixture(t)
+  const request = peer.request.bind(peer)
+  let reads = 0
+  peer.request = async (method, params) => {
+    if (method === 'account/rateLimits/read') {
+      reads++
+      throw new Error('Quota unavailable')
+    }
+    return request(method, params)
+  }
+  peer.config.model_reasoning_effort = 'xhigh'
+  peer.catalog.push({ model: 'test-astra', defaultReasoningEffort: 'xhigh',
+    supportedReasoningEfforts: ['low', 'medium', 'xhigh'].map(reasoningEffort => ({ reasoningEffort })) })
+  const list = await jobs.listModels()
+  assert.equal(list.usage, null)
+  assert.equal(list.models.length, 2)
+  const { id } = jobs.start({ task: 'Review.', model: 'test-astra', reasoning_effort: 'medium' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal((await jobs.wait({ task_id: id })).reasoningEffort, 'medium')
+  peer.complete()
+  assert.equal(reads, 1)
+})
+
 test('return immediately, steer the active turn, and continue the same thread', async t => {
   const { jobs, peer } = fixture(t)
   const task = await running(jobs)
